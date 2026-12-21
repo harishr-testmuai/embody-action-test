@@ -1,0 +1,55 @@
+name: Run on TestMu Embody
+description: Run a command on a TestMu Embody machine (Ubuntu, macOS or Android emulator) and get the result back in your workflow.
+author: TestMu AI
+
+branding:
+  icon: monitor
+  color: purple
+
+inputs:
+  username:
+    description: Your TestMu AI username. Pass it from a secret.
+    required: true
+  access-key:
+    description: Your TestMu AI access key. Pass it from a secret.
+    required: true
+  machine:
+    description: The Embody machine to lease, by template name. ubuntu, macos-sequoia, macos-tahoe, macos-goldengate, ios-simulator (macOS with the iOS Simulator) or android-emulator. Real phones are not supported, because they can't run shell commands.
+    required: false
+    default: ubuntu
+  run:
+    description: The shell command(s) to run on the machine, from the repository root.
+    required: true
+  working-directory:
+    description: Directory to run the command in, relative to the repository root.
+    required: false
+    default: .
+  env:
+    description: Extra environment variables for the command, one KEY=VALUE per line. Values are kept out of Embody's logs.
+    required: false
+    default: ""
+  checkout:
+    description: Fetch this repository at the commit being tested onto the machine. Set to false if your command sets itself up.
+    required: false
+    default: "true"
+  token:
+    description: Token used to fetch a private repository onto the machine. Defaults to the job's GITHUB_TOKEN.
+    required: false
+    default: ${{ github.token }}
+  timeout-minutes:
+    description: Longest the command may run. The machine is released after this, whatever happens.
+    required: false
+    default: "30"
+
+outputs:
+  exit-code:
+    description: The command's exit code.
+  passed:
+    description: "\"true\" if the command exited with 0, otherwise \"false\"."
+  lease-id:
+    description: The Embody lease the command ran on.
+
+runs:
+  using: node24
+  main: dist/main/index.js
+  post: dist/post/index.js
