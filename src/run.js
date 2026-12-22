@@ -181,7 +181,7 @@ export async function runOnEmbody(o) {
   const runDir = `${home}/${RUN_DIR}`;
   await client.pushFile(leaseId, `${runDir}/cmd.sh`, command.endsWith("\n") ? command : command + "\n");
   const start = await sh(
-    `cd ${shq(cwd)} && setsid nohup bash -c 'bash ${runDir}/cmd.sh > ${runDir}/out.log 2>&1; echo $? > ${runDir}/exit' > /dev/null 2>&1 < /dev/null &\necho started`,
+    `cd ${shq(cwd)} && setsid nohup bash -c 'bash -e ${runDir}/cmd.sh > ${runDir}/out.log 2>&1; echo $? > ${runDir}/exit' > /dev/null 2>&1 < /dev/null &\necho started`,
     { timeoutSeconds: 30, ...(Object.keys(env).length ? { sensitive: true, env } : {}) },
   );
   if (start.exit_code !== 0) {

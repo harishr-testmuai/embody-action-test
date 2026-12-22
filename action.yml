@@ -18,7 +18,7 @@ inputs:
     required: false
     default: ubuntu
   run:
-    description: The shell command(s) to run on the machine, from the repository root.
+    description: The shell command(s) to run on the machine, from the repository root. Runs with bash -e, like a GitHub run step, so it stops at the first failing line.
     required: true
   working-directory:
     description: Directory to run the command in, relative to the repository root.

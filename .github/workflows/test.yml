@@ -1,0 +1,51 @@
+name: Test the action
+
+on:
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  # The machine fetches this (private) repository with the job's token.
+  private-checkout:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./
+        with:
+          username: ${{ secrets.LT_USERNAME }}
+          access-key: ${{ secrets.LT_ACCESS_KEY }}
+          run: git log -1 --oneline && ls action.yml
+          record: "false"
+          timeout-minutes: "5"
+
+  # A real test suite: files (one over 256 KB), the recording, the summary and the PR comment.
+  playwright-sample:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: embody
+        uses: ./
+        with:
+          username: ${{ secrets.LT_USERNAME }}
+          access-key: ${{ secrets.LT_ACCESS_KEY }}
+          checkout: "false"
+          run: |
+            git clone -q --depth 1 https://github.com/LambdaTest/Embody-Playwright-Sample sample
+            cd sample
+            npm ci --no-audit --no-fund
+            CHROME_PATH=/usr/bin/google-chrome WORKERS=4 ./run.sh --headed
+          artifacts: |
+            sample/results/**/summary.md
+            sample/results/**/report.json
+            sample/results/**/run.log
+          timeout-minutes: "15"
+          pr-comment: "true"
+      - name: Show the outputs
+        if: always()
+        run: |
+          echo "passed=${{ steps.embody.outputs.passed }} exit-code=${{ steps.embody.outputs.exit-code }} lease=${{ steps.embody.outputs.lease-id }}"
+          ls -R "${{ steps.embody.outputs.results-dir }}" || true
