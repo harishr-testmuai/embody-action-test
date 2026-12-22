@@ -166518,6 +166518,7 @@ const SETUP_MARGIN_SECONDS = 600; // checkout and fetching results, on top of ti
 const MAX_TIMEOUT_MINUTES = (MAX_TTL_SECONDS - SETUP_MARGIN_SECONDS) / 60;
 const IDLE_TIMEOUT_SECONDS = 600;
 const QUEUE_LIMIT_MS = 15 * 60 * 1000; // a lease still waiting after this fails
+const CONCURRENCY_RETRY_MS = 20_000; // how often to ask again when every parallel session is in use
 const LOG_CHUNK_BYTES = 15000; // below exec's 20,000-character output limit
 const START_GRACE_MS = 60_000; // the command must have started (written its pid) by then
 const POLL_RETRIES = 5; // transient errors tolerated in a row while polling
@@ -166619,22 +166620,43 @@ async function runOnEmbody(o) {
       ...(name ? { name } : {}),
       wait_seconds: 45,
     });
+  let ttl = Math.min(MAX_TTL_SECONDS, timeoutSeconds + SETUP_MARGIN_SECONDS);
+  const firstTry = now();
+  let waiting = false;
   let lease;
-  try {
-    lease = await create(Math.min(MAX_TTL_SECONDS, timeoutSeconds + SETUP_MARGIN_SECONDS));
-  } catch (error) {
-    // The account's plan allows shorter leases: use the longest it allows, and fit the command in it.
-    const allowed = Number(/ttl_seconds must be between \d+ and (\d+)/.exec(error.message)?.[1]);
-    if (!allowed) throw error;
-    const fits = Math.max(60, allowed - SETUP_MARGIN_SECONDS);
-    if (fits < timeoutSeconds) {
-      log.warning(
-        `Your TestMu AI plan allows leases of at most ${Math.round(allowed / 60)} minutes, ` +
-          `so the command gets ${Math.round(fits / 60)} minutes instead of ${timeoutMinutes}.`,
-      );
-      timeoutSeconds = fits;
+  for (;;) {
+    try {
+      lease = await create(ttl);
+      break;
+    } catch (error) {
+      // The account's plan allows shorter leases: use the longest it allows, and fit the command in it.
+      const allowed = Number(/ttl_seconds must be between \d+ and (\d+)/.exec(error.message)?.[1]);
+      if (allowed && allowed < ttl) {
+        const fits = Math.max(60, allowed - SETUP_MARGIN_SECONDS);
+        if (fits < timeoutSeconds) {
+          log.warning(
+            `Your TestMu AI plan allows leases of at most ${Math.round(allowed / 60)} minutes, ` +
+              `so the command gets ${Math.round(fits / 60)} minutes instead of ${timeoutMinutes}.`,
+          );
+          timeoutSeconds = fits;
+        }
+        ttl = allowed;
+        continue;
+      }
+      // Every parallel session of the account is in use (often other jobs of the same run): wait for one.
+      if (/CONCURRENCY_LIMIT_REACHED/.test(error.message)) {
+        if (now() - firstTry > QUEUE_LIMIT_MS) {
+          throw new Error(`no parallel session of your TestMu AI account came free within 15 minutes: ${error.message}`);
+        }
+        if (!waiting) {
+          log.info("All of your account's parallel Embody sessions are in use; waiting for one to come free (up to 15 minutes)...");
+          waiting = true;
+        }
+        await sleep(CONCURRENCY_RETRY_MS);
+        continue;
+      }
+      throw error;
     }
-    lease = await create(allowed);
   }
   onLease(lease);
   const leaseId = lease.lease_id;

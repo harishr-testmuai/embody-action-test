@@ -325,6 +325,29 @@ describe("runOnEmbody", () => {
     expect(out.warning.join()).toMatch(/at most 30 minutes, so the command gets 20 minutes instead of 30/);
   });
 
+  it("waits for a parallel session to come free", async () => {
+    const client = fakeClient();
+    const create = client.leaseCreate;
+    let busy = 3;
+    client.leaseCreate = async (args) => {
+      if (busy-- > 0) throw new Error("Embody lease_create failed: CONCURRENCY_LIMIT_REACHED: concurrent lease limit reached");
+      return create(args);
+    };
+    const { out, log } = capture();
+    const result = await runOnEmbody(base(client, log));
+    expect(result.exitCode).toBe(0);
+    expect(out.info.filter((m) => /parallel Embody sessions are in use/.test(m))).toHaveLength(1);
+  });
+
+  it("gives up waiting for a parallel session after 15 minutes", async () => {
+    const client = fakeClient();
+    client.leaseCreate = async () => {
+      throw new Error("Embody lease_create failed: CONCURRENCY_LIMIT_REACHED");
+    };
+    let t = 0;
+    await expect(runOnEmbody(base(client, capture().log, { now: () => (t += 60_000) }))).rejects.toThrow(/within 15 minutes/);
+  });
+
   it("passes other lease errors through", async () => {
     const client = fakeClient();
     client.leaseCreate = async () => {

@@ -109,7 +109,7 @@ Give each use its own `artifact-name`, so the uploads don't collide:
           artifact-name: embody-${{ matrix.project }}
 ```
 
-Each job leases its own machine, so a matrix needs as many parallel Embody sessions as it has jobs. Legs never touch each other's machines: every use of the action labels its lease with its own ID, and cleanup releases only that.
+Each job leases its own machine. If the account has fewer parallel Embody sessions than the run has jobs (a free account has one), the extra jobs wait for a session to come free, up to 15 minutes, so they run one after another. Legs never touch each other's machines: every use of the action labels its lease with its own ID, and cleanup releases only that.
 
 ## Inputs
 
@@ -153,6 +153,7 @@ Both `env` and `secret-env`, and the command's output, are sent to Embody as sen
 
 - **Machines.** Only `ubuntu` has been tested. The Ubuntu image has Node 22, npm, git, Python 3.12 and Google Chrome (`/usr/bin/google-chrome`, display `:50`), 4 CPUs and 7.8 GB RAM. No `sudo` and no Docker.
 - **Time.** The lease lasts `timeout-minutes` plus 10 minutes for checkout and results, within what the account's plan allows: up to 6 hours, but 30 minutes on a free account, where the command gets at most 20 minutes (the step warns when it shortens the timeout). A machine still not ready after 15 minutes in the queue fails the step. If the command hasn't started within a minute (for example a wrong `working-directory`), the step fails at once instead of waiting for the timeout.
+- **Parallel sessions.** When every parallel session of the account is in use, the step waits for one (asking every 20 seconds, up to 15 minutes) instead of failing.
 - **Network blips.** Reading the command's output retries up to 5 times. Files and the recording are brought back and attached even when the step fails.
 - **Files.** Up to 50 files, 20 MB each. Files over 256 KB are split on the machine and joined again on the runner. `node_modules` and `.git` are never searched, and at most 5,000 files are listed (with a warning past that).
 - **Fork pull requests** don't get the repository's secrets, so the step is skipped with a warning.
@@ -167,12 +168,12 @@ The machine is released as soon as the command finishes, before the uploads. A `
 
 | What | How | Result |
 |---|---|---|
-| Unit tests | 63 tests with a fake Embody client (`npm test`) | Pass |
+| Unit tests | 65 tests with a fake Embody client (`npm test`) | Pass |
 | Playwright sample on Ubuntu, run locally | 113 tests, headed, 4 workers | 108 passed, 5 skipped, 1m 19s end to end; files, recording and summary came back |
 | File over 256 KB | Random 400 KB file | Byte-for-byte match (sha256) |
 | GitHub Actions, private repo | `.github/workflows/test.yml`: private checkout job | Pass |
 | GitHub Actions, full features | Same workflow: Playwright sample job on a pull request | Pass; PR comment, job summary, files artifact (with a 370 KB `report.json`) and recording artifact all present |
-| GitHub Actions, matrix | Two legs at once, one finishing a minute before the other | See the latest run of `.github/workflows/test.yml` |
+| GitHub Actions, matrix | Two legs, one finishing a minute before the other (on a one-session free account they wait for each other instead of overlapping) | See the latest run of `.github/workflows/test.yml` |
 | GitHub Actions, failures | A failing pipe, and a missing `working-directory` | See the latest run of `.github/workflows/test.yml` |
 
 Not tested yet: macOS, iOS Simulator and Android emulator machines; a cancelled job (the `post` step should release the lease); a matrix larger than the account's parallel sessions. `src/main.js` and `src/post.js` (the GitHub glue) are covered by the workflow runs, not by unit tests.
