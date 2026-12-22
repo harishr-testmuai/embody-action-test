@@ -79,6 +79,31 @@ export class EmbodyClient {
     });
   }
 
+  /** Reads a file from the machine (up to 256 KB). Returns a Buffer. */
+  async pullFile(leaseId, remotePath) {
+    const r = await this.call("file_transfer", { lease_id: leaseId, action: "pull", remote_path: remotePath });
+    if (typeof r.content_base64 === "string") return Buffer.from(r.content_base64, "base64");
+    if (typeof r.content === "string") return Buffer.from(r.content, "utf8");
+    throw new Error(`no content returned for ${remotePath}`);
+  }
+
+  /** Starts or stops the screen recording. stop returns { name, url, seconds, size_bytes }. */
+  record(leaseId, action) {
+    return this.call("record", { lease_id: leaseId, action });
+  }
+
+  /** Downloads a recording. Its URL needs the same credentials (it answers 401 without them). */
+  async download(url) {
+    // The credentials go only to Embody's own HTTPS hosts, whatever URL comes back.
+    const { protocol, hostname } = new URL(url);
+    if (protocol !== "https:" || !(hostname === "lambdatest.com" || hostname.endsWith(".lambdatest.com"))) {
+      throw new Error(`refusing to send credentials to ${hostname}`);
+    }
+    const res = await fetch(url, { headers: { Authorization: this.authorization } });
+    if (!res.ok) throw new Error(`download failed: HTTP ${res.status}`);
+    return Buffer.from(await res.arrayBuffer());
+  }
+
   async close() {
     await this.client?.close().catch(() => {});
     this.client = null;

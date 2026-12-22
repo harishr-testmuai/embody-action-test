@@ -40,6 +40,26 @@ inputs:
     description: Longest the command may run. The machine is released after this, whatever happens.
     required: false
     default: "30"
+  artifacts:
+    description: Files to bring back from the machine and attach to the workflow run, one path or glob per line, relative to working-directory (for example results/**/*.xml). Up to 50 files, 20 MB each.
+    required: false
+    default: ""
+  record:
+    description: Record the machine's screen while the command runs, and attach the video to the workflow run.
+    required: false
+    default: "true"
+  artifact-name:
+    description: Name of the workflow artifact with the files. The recording is attached as <artifact-name>-recording. Set a different name for each use in one run (for example in a matrix).
+    required: false
+    default: embody-${{ github.job }}
+  summary:
+    description: Write a short report (status, machine, duration, Embody session link, artifacts) to the job summary on the run page.
+    required: false
+    default: "true"
+  pr-comment:
+    description: On pull requests, post the same report as a comment, and update it on later runs instead of adding new ones. Needs "permissions: pull-requests: write". Fork pull requests get a warning instead, because their token can't comment.
+    required: false
+    default: "false"
 
 outputs:
   exit-code:
@@ -48,6 +68,10 @@ outputs:
     description: "\"true\" if the command exited with 0, otherwise \"false\"."
   lease-id:
     description: The Embody lease the command ran on.
+  results-dir:
+    description: Folder on the runner with the files that were brought back, for later steps.
+  recording-path:
+    description: Path on the runner of the screen recording, if one was saved.
 
 runs:
   using: node24

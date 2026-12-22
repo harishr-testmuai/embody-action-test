@@ -1,4 +1,8 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { globBase, matchFiles, parsePatterns } from "../src/collect.js";
 import { joinWorkingDirectory, parseEnv, runOnEmbody, shq } from "../src/run.js";
 import { EmbodyError } from "../src/embody.js";
 import { hasLabels, runLabels } from "../src/labels.js";
@@ -7,7 +11,14 @@ import { hasLabels, runLabels } from "../src/labels.js";
  * A fake Embody. The command's output arrives in `chunks`, one per poll; the command
  * ends with `exitCode` after the last chunk (or never, with exitCode null).
  */
-function fakeClient({ states = ["ready"], chunks = ["hello\n"], exitCode = 0, checkoutExit = 0 } = {}) {
+function fakeClient({
+  states = ["ready"],
+  chunks = ["hello\n"],
+  exitCode = 0,
+  checkoutExit = 0,
+  files = {},
+  recordFails = false,
+} = {}) {
   const calls = [];
   let log = "";
   let polls = 0;
@@ -31,8 +42,26 @@ function fakeClient({ states = ["ready"], chunks = ["hello\n"], exitCode = 0, ch
       calls.push(["pushFile", path, content]);
       return {};
     },
+    async record(leaseId, action) {
+      calls.push(["record", action]);
+      if (recordFails) throw new Error("recording unavailable");
+      return action === "stop"
+        ? { name: "recording-1.mp4", url: "https://embody-api.lambdatest.com/v1/r/recording-1.mp4", seconds: 12 }
+        : {};
+    },
+    async download(url) {
+      calls.push(["download", url]);
+      return Buffer.from("MP4DATA");
+    },
+    async pullFile(leaseId, remotePath) {
+      calls.push(["pullFile", remotePath]);
+      const rel = remotePath.replace(/^.*?embody-work\//, "");
+      if (!(rel in files)) throw new Error("file too large");
+      return Buffer.from(files[rel]);
+    },
     async exec(leaseId, command, opts = {}) {
       calls.push(["exec", command, opts]);
+      if (command.includes("for b in")) return { exit_code: 0, stdout: Object.keys(files).concat("results/big.bin").join("\n") + "\n" };
       if (command.includes('echo "$HOME"')) return { exit_code: 0, stdout: "/home/agent\n" };
       if (command.includes("git init")) {
         return checkoutExit === 0
@@ -224,5 +253,134 @@ describe("helpers", () => {
 
   it("reads error codes from Embody errors", () => {
     expect(new EmbodyError("lease_create", "INSUFFICIENT_CREDITS: add credits").code).toBe("INSUFFICIENT_CREDITS");
+  });
+});
+
+describe("recording and files", () => {
+  const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "embody-test-"));
+
+  it("records around the command and saves the video", async () => {
+    const client = fakeClient();
+    const { log } = capture();
+    const destDir = tmp();
+    const result = await runOnEmbody(base(client, log, { record: true, destDir }));
+    const order = client.calls.map((c) => (c[0] === "exec" && c[1].includes("setsid") ? "start-command" : c[0] === "record" ? `record-${c[1]}` : null)).filter(Boolean);
+    expect(order).toEqual(["record-start", "start-command", "record-stop"]);
+    expect(fs.readFileSync(result.recordingPath, "utf8")).toBe("MP4DATA");
+    expect(path.basename(result.recordingPath)).toBe("recording-1.mp4");
+  });
+
+  it("keeps going when recording fails", async () => {
+    const client = fakeClient({ recordFails: true });
+    const { out, log } = capture();
+    const result = await runOnEmbody(base(client, log, { record: true, destDir: tmp() }));
+    expect(result.exitCode).toBe(0);
+    expect(result.recordingPath).toBeNull();
+    expect(out.warning.join()).toMatch(/could not start/);
+  });
+
+  it("brings back matching files, keeps their paths, and skips unreadable ones", async () => {
+    const client = fakeClient({
+      exitCode: 1,
+      files: { "results/run-1/summary.md": "# ok", "results/run-1/report.json": "{}", "src/app.js": "x" },
+    });
+    const { out, log } = capture();
+    const destDir = tmp();
+    const result = await runOnEmbody(base(client, log, { artifacts: ["results/**/*.md", "results/*.bin"], destDir }));
+    expect(result.exitCode).toBe(1); // files come back after a failure too
+    expect(result.files).toEqual(["results/run-1/summary.md"]);
+    expect(fs.readFileSync(path.join(destDir, "files/results/run-1/summary.md"), "utf8")).toBe("# ok");
+    expect(out.warning.join()).toMatch(/results\/big.bin: file too large/);
+  });
+});
+
+describe("glob helpers", () => {
+  it("parses artifact patterns and refuses paths outside", () => {
+    expect(parsePatterns("./results/**/*.xml\n\n# c\nout.txt")).toEqual(["results/**/*.xml", "out.txt"]);
+    expect(() => parsePatterns("../secret")).toThrow(/inside the working directory/);
+    expect(() => parsePatterns("/etc/passwd")).toThrow(/inside the working directory/);
+  });
+
+  it("finds the folder to search", () => {
+    expect(globBase("results/**/summary.md")).toBe("results");
+    expect(globBase("*.xml")).toBe(".");
+    expect(globBase("a/b/c.txt")).toBe("a/b/c.txt");
+  });
+
+  it("matches globs like a shell with globstar", () => {
+    const files = ["results/a.xml", "results/x/y/b.xml", "results/x/c.txt", "top.xml", "./other/d.xml"];
+    expect(matchFiles(files, ["results/**/*.xml"])).toEqual(["results/a.xml", "results/x/y/b.xml"]);
+    expect(matchFiles(files, ["*.xml"])).toEqual(["top.xml"]);
+    expect(matchFiles(files, ["**/*.xml"])).toEqual(["results/a.xml", "results/x/y/b.xml", "top.xml", "other/d.xml"]);
+    expect(matchFiles(files, ["results/?.xml"])).toEqual(["results/a.xml"]);
+  });
+
+  it("only sends credentials to Embody hosts", async () => {
+    const { EmbodyClient } = await import("../src/embody.js");
+    const c = new EmbodyClient({ username: "u", accessKey: "k" });
+    await expect(c.download("https://evil.example.com/x.mp4")).rejects.toThrow(/refusing/);
+    await expect(c.download("http://embody-api.lambdatest.com/x.mp4")).rejects.toThrow(/refusing/);
+  });
+});
+
+import { CHUNK_BYTES, MAX_FILE_BYTES, pullLargeFile } from "../src/collect.js";
+
+describe("pullLargeFile", () => {
+  /** A machine holding one file of `size` bytes that refuses plain pulls over 256 KB. */
+  function machine(size) {
+    const data = Buffer.alloc(size, 7);
+    data[size - 1] = 9; // make the order of the parts matter
+    const execs = [];
+    const parts = {};
+    for (let i = 0; i * CHUNK_BYTES < size; i++) {
+      parts[`part.a${String.fromCharCode(97 + i)}`] = data.subarray(i * CHUNK_BYTES, (i + 1) * CHUNK_BYTES);
+    }
+    return {
+      data,
+      execs,
+      async pullFile(leaseId, p) {
+        if (p === "/w/big.json") {
+          if (size > 256 * 1024) throw new Error("NOT_AVAILABLE: too big");
+          return data;
+        }
+        const name = p.replace("/tmp/x/", "");
+        if (!(name in parts)) throw new Error(`no ${p}`);
+        return parts[name];
+      },
+      async exec(leaseId, command) {
+        execs.push(command);
+        if (command.startsWith("wc -c")) return { stdout: `${size}\n`, exit_code: 0 };
+        if (command.includes("split -b")) return { stdout: `/tmp/x\n${Object.keys(parts).reverse().join("\n")}\n`, exit_code: 0 };
+        return { stdout: "", exit_code: 0 };
+      },
+    };
+  }
+
+  it("pulls small files in one go", async () => {
+    const m = machine(1000);
+    expect((await pullLargeFile(m, "l", "/w/big.json")).length).toBe(1000);
+    expect(m.execs).toEqual([]);
+  });
+
+  it("splits, joins in order and cleans up big files", async () => {
+    const m = machine(373029);
+    const got = await pullLargeFile(m, "l", "/w/big.json");
+    expect(got.equals(m.data)).toBe(true);
+    expect(m.execs.some((c) => c.includes(`split -b ${CHUNK_BYTES} '/w/big.json'`))).toBe(true);
+    expect(m.execs.at(-1)).toBe("rm -rf '/tmp/x'");
+  });
+
+  it("refuses files over the limit", async () => {
+    const m = machine(300 * 1024);
+    m.exec = async () => ({ stdout: `${MAX_FILE_BYTES + 1}\n` });
+    await expect(pullLargeFile(m, "l", "/w/big.json")).rejects.toThrow(/MB limit/);
+  });
+
+  it("keeps the original error when the file isn't big", async () => {
+    const m = machine(10);
+    m.pullFile = async () => {
+      throw new Error("no such file");
+    };
+    await expect(pullLargeFile(m, "l", "/w/big.json")).rejects.toThrow("no such file");
   });
 });

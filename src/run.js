@@ -3,6 +3,11 @@
 // The caller releases the lease. Everything Embody-facing goes through `client`, so tests
 // can pass a fake one.
 
+import fs from "node:fs";
+import path from "node:path";
+import { collectFiles } from "./collect.js";
+import { shq } from "./util.js";
+
 export const SUPPORTED_MACHINES = [
   "ubuntu",
   "macos-sequoia",
@@ -36,8 +41,7 @@ export function parseEnv(text = "") {
   return env;
 }
 
-/** Quotes a string for a POSIX shell. */
-export const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+export { shq };
 
 /** Joins a relative working directory onto a base, refusing to leave it. */
 export function joinWorkingDirectory(base, rel = ".") {
@@ -66,6 +70,9 @@ const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
  * @param {string} [o.name]         session name shown on the Embody dashboard
  * @param {(lease:object) => void} [o.onLease]  called as soon as the lease exists
  * @param {{info:Function, warning:Function, output:Function}} o.log
+ * @param {boolean} [o.record]      record the screen while the command runs
+ * @param {string[]} [o.artifacts]  globs of files to bring back, relative to the working directory
+ * @param {string} [o.destDir]      local folder for the recording and the files
  */
 export async function runOnEmbody(o) {
   const {
@@ -84,7 +91,11 @@ export async function runOnEmbody(o) {
     pollMs = 3000,
     sleep = defaultSleep,
     now = () => Date.now(),
+    record = false,
+    artifacts = [],
+    destDir,
   } = o;
+  if ((record || artifacts.length) && !destDir) throw new Error("destDir is needed for record and artifacts");
 
   if (!SUPPORTED_MACHINES.includes(machine)) {
     throw new Error(
@@ -155,6 +166,17 @@ export async function runOnEmbody(o) {
   }
   const cwd = joinWorkingDirectory(base, workingDirectory);
 
+  // Recording: a failure here never fails the run.
+  let recording = false;
+  if (record) {
+    try {
+      await client.record(leaseId, "start");
+      recording = true;
+    } catch (error) {
+      log.warning(`Screen recording could not start: ${error.message}`);
+    }
+  }
+
   // 3. Command, in the background. It runs from a script file, so any quoting in `run` is kept as is.
   const runDir = `${home}/${RUN_DIR}`;
   await client.pushFile(leaseId, `${runDir}/cmd.sh`, command.endsWith("\n") ? command : command + "\n");
@@ -216,5 +238,41 @@ export async function runOnEmbody(o) {
     if (!chunk || offset >= size) await sleep(pollMs);
   }
 
-  return { leaseId, exitCode, timedOut, dashboardUrl: lease.dashboard_url };
+  // 5. Recording and files, before the caller releases the machine.
+  let recordingPath = null;
+  if (recording) {
+    try {
+      const stopped = await client.record(leaseId, "stop");
+      if (stopped?.url) {
+        const data = await client.download(stopped.url);
+        const name = path.basename(stopped.name || "recording.mp4").replace(/[^A-Za-z0-9._-]/g, "_");
+        recordingPath = path.join(destDir, "recording", name);
+        fs.mkdirSync(path.dirname(recordingPath), { recursive: true });
+        fs.writeFileSync(recordingPath, data);
+        log.info(`Saved the screen recording (${Math.round(data.length / 1024)} KB${stopped.seconds ? `, ${Math.round(stopped.seconds)} s` : ""}).`);
+      } else {
+        log.warning("The recording stopped but no download link came back.");
+      }
+    } catch (error) {
+      log.warning(`Could not save the screen recording: ${error.message}`);
+    }
+  }
+
+  let files = [];
+  if (artifacts.length) {
+    try {
+      files = await collectFiles({
+        client,
+        leaseId,
+        cwd,
+        patterns: artifacts,
+        destDir: path.join(destDir, "files"),
+        log,
+      });
+    } catch (error) {
+      log.warning(`Could not bring back files: ${error.message}`);
+    }
+  }
+
+  return { leaseId, exitCode, timedOut, dashboardUrl: lease.dashboard_url, recordingPath, files };
 }
