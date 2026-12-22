@@ -167,7 +167,7 @@ The machine is released as soon as the command finishes, before the uploads. A `
 
 | What | How | Result |
 |---|---|---|
-| Unit tests | 60 tests with a fake Embody client (`npm test`) | Pass |
+| Unit tests | 63 tests with a fake Embody client (`npm test`) | Pass |
 | Playwright sample on Ubuntu, run locally | 113 tests, headed, 4 workers | 108 passed, 5 skipped, 1m 19s end to end; files, recording and summary came back |
 | File over 256 KB | Random 400 KB file | Byte-for-byte match (sha256) |
 | GitHub Actions, private repo | `.github/workflows/test.yml`: private checkout job | Pass |
