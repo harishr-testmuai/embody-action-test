@@ -1,8 +1,9 @@
 // Reporting: the job summary on the run page and the optional pull request comment.
 // The functions that build text are pure so they can be tested without GitHub.
 
-/** Hidden marker that lets a later run find and update its own comment. */
-export const commentMarker = (artifactName) => `<!-- run-on-testmu-embody:${artifactName} -->`;
+/** Hidden marker that lets a later run find and update its own comment. The name is reduced to safe characters so it can't close the HTML comment. */
+export const commentMarker = (artifactName) =>
+  `<!-- run-on-testmu-embody:${String(artifactName).replace(/[^A-Za-z0-9._-]/g, "_")} -->`;
 
 export function formatDuration(seconds) {
   const s = Math.max(0, Math.round(seconds));
@@ -61,11 +62,19 @@ export function buildReport(r) {
   return lines.join("\n") + "\n";
 }
 
-/** The pull request number for this event, or null when the run is not for a PR. */
+/**
+ * The pull request number for this event, or null when the run is not for a PR. Only events that
+ * carry the pull request itself count: on issue_comment the commit tested is the default branch,
+ * so a report there would look like a result for the PR's code.
+ */
 export function pullRequestNumber(event) {
-  const n = event?.pull_request?.number ?? (event?.issue?.pull_request ? event.issue.number : undefined);
+  const n = event?.pull_request?.number;
   return Number.isInteger(n) ? n : null;
 }
+
+/** True for a comment this action may update: it has the marker and a bot (the job's token) wrote it. */
+export const isOwnComment = (comment, marker) =>
+  typeof comment?.body === "string" && comment.body.includes(marker) && comment.user?.type === "Bot";
 
 /**
  * Creates the PR comment, or updates the one an earlier run left (found by its marker).
@@ -94,7 +103,7 @@ export async function upsertComment({ apiUrl, repository, number, token, body, m
   let existing = null;
   for (let page = 1; page <= 10 && !existing; page++) {
     const comments = await request(`${base}/${number}/comments?per_page=100&page=${page}`);
-    existing = comments.find((c) => typeof c.body === "string" && c.body.includes(marker)) ?? null;
+    existing = comments.find((c) => isOwnComment(c, marker)) ?? null;
     if (comments.length < 100) break;
   }
 

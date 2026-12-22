@@ -25,13 +25,13 @@ export function parsePatterns(text = "") {
 export function globBase(pattern) {
   const fixed = [];
   for (const part of pattern.split("/")) {
-    if (/[*?[]/.test(part)) break;
+    if (/[*?]/.test(part)) break;
     fixed.push(part);
   }
   return fixed.join("/") || ".";
 }
 
-/** A glob as a RegExp: `**` any folders, `*` and `?` within one name. */
+/** A glob as a RegExp: `**` any folders, `*` and `?` within one name (dotfiles included). Other characters are literal. */
 export function globToRegExp(pattern) {
   let re = "";
   for (let i = 0; i < pattern.length; i++) {
@@ -67,11 +67,6 @@ export function matchFiles(listed, patterns) {
   return out;
 }
 
-/**
- * Finds the files matching `patterns` under `cwd` on the machine and saves them under `destDir`,
- * keeping their relative paths. A file that can't be read (too big, gone) is skipped with a warning.
- * Returns the relative paths that were saved.
- */
 /** Embody pulls at most 256 KB at once; bigger files come back in parts of this size. */
 export const CHUNK_BYTES = 192 * 1024;
 /** Largest single file brought back. */
@@ -110,17 +105,44 @@ export async function pullLargeFile(client, leaseId, remotePath) {
   }
 }
 
+/**
+ * The folders to search, each with how deep to look: patterns without `**` need only as many
+ * levels as they have, so `*.xml` doesn't list the whole repository. null means no limit.
+ */
+export function searchPlan(patterns) {
+  const plan = new Map();
+  for (const pattern of patterns) {
+    const base = globBase(pattern);
+    const baseDepth = base === "." ? 0 : base.split("/").length;
+    const depth = pattern.includes("**") ? null : Math.max(1, pattern.split("/").length - baseDepth);
+    const known = plan.get(base);
+    plan.set(base, known === undefined ? depth : known === null || depth === null ? null : Math.max(known, depth));
+  }
+  return plan;
+}
+
+/**
+ * Finds the files matching `patterns` under `cwd` on the machine and saves them under `destDir`,
+ * keeping their relative paths. A file that can't be read (too big, gone) is skipped with a warning.
+ * Returns the relative paths that were saved.
+ */
 export async function collectFiles({ client, leaseId, cwd, patterns, destDir, log }) {
   if (!patterns.length) return [];
-  const bases = [...new Set(patterns.map(globBase))];
+  const searches = [...searchPlan(patterns)].map(
+    ([base, depth]) =>
+      `b=${shq(base)}; if [ -f "$b" ]; then echo "$b"; elif [ -d "$b" ]; then ` +
+      `find "$b" ${depth === null ? "" : `-maxdepth ${depth} `}\\( -name node_modules -o -name .git \\) -prune -o -type f -print; fi`,
+  );
   const res = await client.exec(
     leaseId,
-    `cd ${shq(cwd)} && for b in ${bases.map(shq).join(" ")}; do ` +
-      `if [ -f "$b" ]; then echo "$b"; elif [ -d "$b" ]; then find "$b" -type f -not -path '*/node_modules/*' -not -path '*/.git/*'; fi; ` +
-      `done 2>/dev/null | head -n ${MAX_LISTED}`,
-    { timeoutSeconds: 60 },
+    `cd ${shq(cwd)} && { ${searches.join("; ")}; } 2>/dev/null | head -n ${MAX_LISTED + 1}`,
+    { timeoutSeconds: 120 },
   );
   const listed = (res.stdout ?? "").split("\n").filter(Boolean);
+  if (listed.length > MAX_LISTED) {
+    log.warning(`More than ${MAX_LISTED} files under the artifacts folders; only the first ${MAX_LISTED} were checked. Use narrower paths.`);
+    listed.length = MAX_LISTED;
+  }
   let files = matchFiles(listed, patterns);
   if (!files.length) {
     log.warning(`No files matched artifacts: ${patterns.join(", ")}`);

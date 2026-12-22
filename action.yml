@@ -1,5 +1,5 @@
 name: Run on TestMu Embody
-description: Run a command on a TestMu Embody machine (Ubuntu, macOS or Android emulator) and get the result back in your workflow.
+description: Run a command on a TestMu Embody machine (Ubuntu, macOS, iOS Simulator or Android emulator) and get the result back in your workflow.
 author: TestMu AI
 
 branding:
@@ -18,14 +18,18 @@ inputs:
     required: false
     default: ubuntu
   run:
-    description: The shell command(s) to run on the machine, from the repository root. Runs with bash -e, like a GitHub run step, so it stops at the first failing line.
+    description: The shell command(s) to run on the machine, from the repository root. Runs with bash -eo pipefail, like a GitHub run step, so it stops at the first failing command, including inside a pipe.
     required: true
   working-directory:
     description: Directory to run the command in, relative to the repository root.
     required: false
     default: .
   env:
-    description: Extra environment variables for the command, one KEY=VALUE per line. Values are kept out of Embody's logs.
+    description: Extra environment variables for the command, one KEY=VALUE per line. For plain settings; use secret-env for secrets.
+    required: false
+    default: ""
+  secret-env:
+    description: Secret environment variables for the command, one KEY=VALUE per line (for example API_KEY=${{ secrets.API_KEY }}). Values are masked in the Actions log. Both env and secret-env are sent to the machine as sensitive, so they stay out of Embody's logs.
     required: false
     default: ""
   checkout:
@@ -33,11 +37,11 @@ inputs:
     required: false
     default: "true"
   token:
-    description: Token used to fetch a private repository onto the machine. Defaults to the job's GITHUB_TOKEN.
+    description: Token used to fetch a private repository onto the machine, and for pr-comment. Defaults to the job's GITHUB_TOKEN; set "permissions" in your workflow so it has only what it needs (contents read, plus pull-requests write for pr-comment).
     required: false
     default: ${{ github.token }}
   timeout-minutes:
-    description: Longest the command may run. The machine is released after this, whatever happens.
+    description: Longest the command may run, at most 350. On plans with shorter leases (a free account: 30 minutes) it is cut to fit, with a warning. After this the command and everything it started are stopped, the step fails with exit code 124, and the machine is released.
     required: false
     default: "30"
   artifacts:
@@ -57,7 +61,7 @@ inputs:
     required: false
     default: "true"
   pr-comment:
-    description: "On pull requests, post the same report as a comment, and update it on later runs instead of adding new ones. Needs the workflow permission pull-requests: write. Fork pull requests get a warning instead, because their token can't comment."
+    description: "On pull requests, post the same report as a comment, and update it on later runs instead of adding new ones. Needs the workflow permission pull-requests: write. On pull requests from forks the whole step is skipped with a warning, because GitHub gives them no secrets."
     required: false
     default: "false"
 

@@ -9,6 +9,7 @@ import { parsePatterns } from "./collect.js";
 import { EmbodyClient, basicAuth } from "./embody.js";
 import { parseEnv, runOnEmbody } from "./run.js";
 import { runLabels } from "./labels.js";
+import { maskSecrets } from "./util.js";
 import { buildReport, commentMarker, pullRequestNumber, upsertComment } from "./report.js";
 
 function readEvent() {
@@ -19,11 +20,10 @@ function readEvent() {
   }
 }
 
-function repoFromEnvironment() {
+function repoFromEnvironment(event) {
   const server = process.env.GITHUB_SERVER_URL || "https://github.com";
   const repository = process.env.GITHUB_REPOSITORY;
   let isPrivate = true; // when unknown, assume private so the token is sent
-  const event = readEvent();
   if (typeof event?.repository?.private === "boolean") isPrivate = event.repository.private;
   return {
     url: `${server}/${repository}.git`,
@@ -60,7 +60,7 @@ async function upload(name, files, rootDirectory, options = {}) {
 }
 
 /** Writes the job summary and, if asked, the PR comment. Never fails the job. */
-async function report(details, { summary, prComment, artifactName, token }) {
+async function report(details, { summary, prComment, artifactName, token, event }) {
   const title = `Run on TestMu Embody: ${process.env.GITHUB_JOB || artifactName}`;
   if (summary && process.env.GITHUB_STEP_SUMMARY) {
     try {
@@ -70,7 +70,7 @@ async function report(details, { summary, prComment, artifactName, token }) {
     }
   }
   if (!prComment) return;
-  const number = pullRequestNumber(readEvent());
+  const number = pullRequestNumber(event);
   if (!number) {
     core.info("[embody] pr-comment is on, but this run is not for a pull request: no comment.");
     return;
@@ -95,24 +95,50 @@ async function report(details, { summary, prComment, artifactName, token }) {
   }
 }
 
+/** True for a pull request from a fork: GitHub gives those runs no secrets. */
+function isForkPullRequest(event) {
+  const head = event?.pull_request?.head?.repo?.full_name;
+  return Boolean(head && head !== event?.repository?.full_name);
+}
+
 async function main() {
-  const username = core.getInput("username", { required: true });
-  const accessKey = core.getInput("access-key", { required: true });
+  const event = readEvent();
+  const username = core.getInput("username");
+  const accessKey = core.getInput("access-key");
+  if (!username || !accessKey) {
+    if (isForkPullRequest(event)) {
+      core.warning("Skipped: pull requests from forks get no secrets, so this step can't sign in to TestMu Embody.");
+      core.setOutput("passed", "false");
+      return;
+    }
+    throw new Error("username and access-key are required: pass them from repository secrets.");
+  }
+  const basic = basicAuth(username, accessKey).slice("Basic ".length);
   core.setSecret(accessKey);
-  core.setSecret(basicAuth(username, accessKey).slice("Basic ".length));
+  core.setSecret(basic);
   const token = core.getInput("token");
   if (token) core.setSecret(token);
 
-  const env = parseEnv(core.getInput("env"));
-  for (const value of Object.values(env)) if (value) core.setSecret(value);
+  // `env` is for plain settings; `secret-env` values are masked in the log. Both go to the machine
+  // as sensitive, so neither appears in Embody's logs.
+  const secretEnv = parseEnv(core.getInput("secret-env"));
+  for (const value of Object.values(secretEnv)) if (value) core.setSecret(value);
+  const env = { ...parseEnv(core.getInput("env")), ...secretEnv };
+  const secrets = [accessKey, basic, token, ...Object.values(secretEnv)];
 
   const timeoutMinutes = Number(core.getInput("timeout-minutes") || "30");
-  if (!Number.isFinite(timeoutMinutes) || timeoutMinutes <= 0) throw new Error("timeout-minutes must be a positive number");
-
   const artifacts = parsePatterns(core.getInput("artifacts"));
   const record = core.getBooleanInput("record");
+  const checkout = core.getBooleanInput("checkout");
   const artifactName = core.getInput("artifact-name") || `embody-${process.env.GITHUB_JOB || "run"}`;
   const destDir = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP || os.tmpdir(), "embody-"));
+
+  const eventName = process.env.GITHUB_EVENT_NAME;
+  if (checkout && (eventName === "pull_request_target" || eventName === "issue_comment")) {
+    core.warning(
+      `On ${eventName}, the commit fetched is ${process.env.GITHUB_SHA?.slice(0, 12)} (the base branch), not the pull request's code.`,
+    );
+  }
 
   const labels = runLabels();
   core.saveState("labels", JSON.stringify(labels));
@@ -123,21 +149,36 @@ async function main() {
     prComment: core.getBooleanInput("pr-comment"),
     artifactName,
     token,
+    event,
   };
   const startedAt = Date.now();
   const details = { machine, exitCode: null, timedOut: false, artifacts: [] };
 
   const client = new EmbodyClient({ username, accessKey });
   let leaseId = null;
+  const release = async () => {
+    if (!leaseId) return;
+    try {
+      await client.leaseRelease(leaseId);
+      core.saveState("released", "true");
+      core.info(`[embody] Released ${leaseId}.`);
+      leaseId = null;
+    } catch (error) {
+      core.warning(`Could not release ${leaseId} (the post step will try again): ${error.message}`);
+    }
+  };
+
+  let result = null;
+  let failure = null;
   try {
-    const result = await runOnEmbody({
+    result = await runOnEmbody({
       client,
       machine,
       command: core.getInput("run", { required: true }),
       workingDirectory: core.getInput("working-directory") || ".",
       env,
-      checkout: core.getBooleanInput("checkout"),
-      repo: repoFromEnvironment(),
+      checkout,
+      repo: repoFromEnvironment(event),
       timeoutMinutes,
       labels,
       name: `${process.env.GITHUB_REPOSITORY ?? "local"} #${process.env.GITHUB_RUN_NUMBER ?? "0"} ${process.env.GITHUB_JOB ?? ""}`.trim(),
@@ -157,58 +198,48 @@ async function main() {
       artifacts,
       destDir,
     });
-
-    // Release first, then upload: the machine isn't needed for the upload.
-    if (leaseId) {
-      try {
-        await client.leaseRelease(leaseId);
-        core.saveState("released", "true");
-        core.info(`[embody] Released ${leaseId}.`);
-        leaseId = null;
-      } catch (error) {
-        core.warning(`Could not release ${leaseId} (the post step will try again): ${error.message}`);
-      }
-    }
-
-    const filesDir = path.join(destDir, "files");
-    if (result.files.length) {
-      core.setOutput("results-dir", filesDir);
-      details.artifacts.push(
-        (await upload(artifactName, result.files.map((f) => path.join(filesDir, f)), filesDir)) ?? {
-          name: artifactName,
-          count: result.files.length,
-        },
-      );
-    }
-    if (result.recordingPath) {
-      core.setOutput("recording-path", result.recordingPath);
-      details.artifacts.push(
-        (await upload(`${artifactName}-recording`, [result.recordingPath], path.dirname(result.recordingPath), {
-          skipArchive: true,
-        })) ?? { name: `${artifactName}-recording` },
-      );
-    }
-
-    const exitCode = result.timedOut ? 124 : result.exitCode;
-    Object.assign(details, { exitCode, timedOut: result.timedOut, dashboardUrl: result.dashboardUrl ?? details.dashboardUrl });
-    core.setOutput("exit-code", String(exitCode));
-    core.setOutput("passed", String(exitCode === 0));
-    if (result.timedOut) core.setFailed(`The command timed out after ${timeoutMinutes} minutes.`);
-    else if (exitCode !== 0) core.setFailed(`The command exited with ${exitCode}.`);
   } catch (error) {
-    details.error = error instanceof Error ? error.message : String(error);
-    core.setOutput("passed", "false");
-    core.setFailed(details.error);
-  } finally {
-    if (leaseId) {
-      try {
-        await client.leaseRelease(leaseId);
-        core.saveState("released", "true");
-        core.info(`[embody] Released ${leaseId}.`);
-      } catch (error) {
-        core.warning(`Could not release ${leaseId} (the post step will try again): ${error.message}`);
-      }
+    failure = error;
+  }
+
+  try {
+    // Release first, then upload: the machine isn't needed for the upload.
+    await release();
+
+    // Files and the recording are attached even when the run failed: that's when they matter most.
+    const collected = result ?? failure?.partial ?? { files: [], recordingPath: null };
+    const filesDir = path.join(destDir, "files");
+    if (collected.files.length) {
+      core.setOutput("results-dir", filesDir);
+      const uploaded = await upload(artifactName, collected.files.map((f) => path.join(filesDir, f)), filesDir);
+      if (uploaded) details.artifacts.push(uploaded);
     }
+    if (collected.recordingPath) {
+      core.setOutput("recording-path", collected.recordingPath);
+      const uploaded = await upload(`${artifactName}-recording`, [collected.recordingPath], path.dirname(collected.recordingPath), {
+        skipArchive: true,
+      });
+      if (uploaded) details.artifacts.push(uploaded);
+    }
+
+    if (failure) {
+      let message = failure instanceof Error ? failure.message : String(failure);
+      if (failure?.code === "INSUFFICIENT_CREDITS") {
+        message += " Add credits to your TestMu AI account: this action never buys them.";
+      }
+      details.error = maskSecrets(message, secrets).slice(0, 500);
+      core.setOutput("passed", "false");
+      core.setFailed(message);
+    } else {
+      const exitCode = result.timedOut ? 124 : result.exitCode;
+      Object.assign(details, { exitCode, timedOut: result.timedOut, dashboardUrl: result.dashboardUrl ?? details.dashboardUrl });
+      core.setOutput("exit-code", String(exitCode));
+      core.setOutput("passed", String(exitCode === 0));
+      if (result.timedOut) core.setFailed(`The command timed out after ${Math.round(result.timeoutSeconds / 60)} minutes.`);
+      else if (exitCode !== 0) core.setFailed(`The command exited with ${exitCode}.`);
+    }
+  } finally {
+    await release();
     await client.close();
   }
   details.durationSeconds = (Date.now() - startedAt) / 1000;

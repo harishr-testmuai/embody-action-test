@@ -1,5 +1,5 @@
 // Post step: runs after the job's steps, including when the run step failed or the job
-// was cancelled. Releases any lease of this job that is still active. Never fails the job.
+// was cancelled. Releases any lease this step created that is still active. Never fails the job.
 import * as core from "@actions/core";
 import { EmbodyClient } from "./embody.js";
 import { hasLabels } from "./labels.js";
@@ -19,8 +19,9 @@ async function post() {
   try {
     const toRelease = new Set();
     if (leaseId && !released) toRelease.add(leaseId);
-    if (labels.github_run_id) {
-      // Also any other active lease of this job, for example one created before a crash.
+    if (labels.embody_step) {
+      // Also a lease this step created but never recorded, for example if it crashed right after
+      // lease_create. Matching on embody_step keeps other steps' and matrix legs' leases safe.
       const { leases = [] } = await client.leaseGet({});
       for (const lease of leases) {
         if (lease.state !== "ended" && hasLabels(lease, labels)) toRelease.add(lease.lease_id);

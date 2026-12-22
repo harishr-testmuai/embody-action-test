@@ -17,11 +17,17 @@ export const SUPPORTED_MACHINES = [
   "android-emulator",
 ];
 
-const MAX_TTL_SECONDS = 21600; // Embody's longest lease (6 h)
-const SETUP_MARGIN_SECONDS = 600; // time for leasing, checkout and fetching results
+// Embody's longest lease (6 h). Plans can allow less (a free account: 30 min); the lease is then
+// shortened to what the account allows, and the command's timeout with it.
+const MAX_TTL_SECONDS = 21600;
+const SETUP_MARGIN_SECONDS = 600; // checkout and fetching results, on top of timeout-minutes
+/** Longest timeout-minutes, so the lease (capped at 6 h) always outlives the command. */
+export const MAX_TIMEOUT_MINUTES = (MAX_TTL_SECONDS - SETUP_MARGIN_SECONDS) / 60;
 const IDLE_TIMEOUT_SECONDS = 600;
 const QUEUE_LIMIT_MS = 15 * 60 * 1000; // a lease still waiting after this fails
 const LOG_CHUNK_BYTES = 15000; // below exec's 20,000-character output limit
+const START_GRACE_MS = 60_000; // the command must have started (written its pid) by then
+const POLL_RETRIES = 5; // transient errors tolerated in a row while polling
 
 const RUN_DIR = "embody-run"; // in the lease user's home
 const WORK_DIR = "embody-work";
@@ -36,12 +42,11 @@ export function parseEnv(text = "") {
     if (eq < 1) throw new Error(`env: expected KEY=VALUE, got "${line.slice(0, 40)}"`);
     const key = line.slice(0, eq).trim();
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) throw new Error(`env: invalid name "${key}"`);
-    env[key] = line.slice(eq + 1);
+    env[key] = line.slice(eq + 1).trimStart();
   }
   return env;
 }
 
-export { shq };
 
 /** Joins a relative working directory onto a base, refusing to leave it. */
 export function joinWorkingDirectory(base, rel = ".") {
@@ -104,19 +109,40 @@ export async function runOnEmbody(o) {
     );
   }
   if (!command.trim()) throw new Error("run is empty");
+  if (!(timeoutMinutes > 0 && timeoutMinutes <= MAX_TIMEOUT_MINUTES)) {
+    throw new Error(`timeout-minutes must be between 1 and ${MAX_TIMEOUT_MINUTES}`);
+  }
   if (checkout && (!repo?.url || !repo?.sha)) throw new Error("checkout needs the repository URL and commit");
 
   // 1. Lease
-  const timeoutSeconds = Math.round(timeoutMinutes * 60);
+  let timeoutSeconds = Math.round(timeoutMinutes * 60);
   log.info(`Leasing a ${machine} machine on TestMu Embody...`);
-  let lease = await client.leaseCreate({
-    template: machine,
-    ttl_seconds: Math.min(MAX_TTL_SECONDS, timeoutSeconds + SETUP_MARGIN_SECONDS),
-    idle_timeout_seconds: IDLE_TIMEOUT_SECONDS,
-    labels,
-    ...(name ? { name } : {}),
-    wait_seconds: 45,
-  });
+  const create = (ttlSeconds) =>
+    client.leaseCreate({
+      template: machine,
+      ttl_seconds: ttlSeconds,
+      idle_timeout_seconds: Math.min(IDLE_TIMEOUT_SECONDS, ttlSeconds),
+      labels,
+      ...(name ? { name } : {}),
+      wait_seconds: 45,
+    });
+  let lease;
+  try {
+    lease = await create(Math.min(MAX_TTL_SECONDS, timeoutSeconds + SETUP_MARGIN_SECONDS));
+  } catch (error) {
+    // The account's plan allows shorter leases: use the longest it allows, and fit the command in it.
+    const allowed = Number(/ttl_seconds must be between \d+ and (\d+)/.exec(error.message)?.[1]);
+    if (!allowed) throw error;
+    const fits = Math.max(60, allowed - SETUP_MARGIN_SECONDS);
+    if (fits < timeoutSeconds) {
+      log.warning(
+        `Your TestMu AI plan allows leases of at most ${Math.round(allowed / 60)} minutes, ` +
+          `so the command gets ${Math.round(fits / 60)} minutes instead of ${timeoutMinutes}.`,
+      );
+      timeoutSeconds = fits;
+    }
+    lease = await create(allowed);
+  }
   onLease(lease);
   const leaseId = lease.lease_id;
   const queuedAt = now();
@@ -133,24 +159,33 @@ export async function runOnEmbody(o) {
 
   const sh = (cmd, opts) => client.exec(leaseId, cmd, opts);
 
-  // Home directory, for file paths. Also prepares the run directory.
-  const home = (await sh(`mkdir -p ~/${RUN_DIR} && rm -f ~/${RUN_DIR}/* && echo "$HOME"`)).stdout.trim();
+  // Home directory, for file paths. Also prepares an empty run directory.
+  const home = ((await sh(`rm -rf ~/${RUN_DIR} && mkdir -p ~/${RUN_DIR} && echo "$HOME"`)).stdout ?? "").trim();
+  if (!home.startsWith("/") || home.includes("\n")) throw new Error(`unexpected home directory on the machine: "${home}"`);
 
   // 2. Code
   let base = home;
   if (checkout) {
     log.info(`Fetching ${repo.url} at ${repo.sha.slice(0, 12)} onto the machine...`);
-    // The token goes only to private repositories, in env with sensitive set, and only into
-    // this one git command: it is never written into .git/config.
+    // The token goes only to private repositories, in env with sensitive set. git reads the auth
+    // header from GIT_CONFIG_* variables, so it is never on a command line (visible in ps) and
+    // never written into .git/config.
     const useToken = Boolean(repo.isPrivate && repo.token);
     const script = [
       "set -e",
+      "export GIT_TERMINAL_PROMPT=0",
       `rm -rf ~/${WORK_DIR} && mkdir -p ~/${WORK_DIR} && cd ~/${WORK_DIR}`,
       "git init -q",
       `git remote add origin ${shq(repo.url)}`,
-      useToken
-        ? `git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$EMBODY_GIT_TOKEN" | base64 | tr -d '\\n')" fetch -q --depth 1 origin ${shq(repo.sha)}`
-        : `git fetch -q --depth 1 origin ${shq(repo.sha)}`,
+      ...(useToken
+        ? [
+            `GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$EMBODY_GIT_TOKEN" | base64 | tr -d '\\n')"`,
+            "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0",
+            "unset EMBODY_GIT_TOKEN",
+          ]
+        : []),
+      `git fetch -q --depth 1 origin ${shq(repo.sha)}`,
+      "unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0",
       "git checkout -q FETCH_HEAD",
       "git log -1 --format='%h %s'",
     ].join("\n");
@@ -166,48 +201,130 @@ export async function runOnEmbody(o) {
   }
   const cwd = joinWorkingDirectory(base, workingDirectory);
 
-  // Recording: a failure here never fails the run.
+  // Recording: a failure here never fails the run. Right after the lease is ready the machine's
+  // screen may not answer yet (MACHINE_UNREACHABLE, "retry in a few seconds"), so it is retried.
   let recording = false;
   if (record) {
     try {
-      await client.record(leaseId, "start");
+      await withRetries(() => client.record(leaseId, "start"), { tries: 4, sleep, log, what: "Starting the screen recording" });
       recording = true;
     } catch (error) {
       log.warning(`Screen recording could not start: ${error.message}`);
     }
   }
 
-  // 3. Command, in the background. It runs from a script file, so any quoting in `run` is kept as is.
   const runDir = `${home}/${RUN_DIR}`;
+  let exitCode = null;
+  let timedOut = false;
+  try {
+    ({ exitCode, timedOut } = await runCommand({ sh, client, leaseId, runDir, cwd, command, env, timeoutSeconds, log, pollMs, sleep, now }));
+  } catch (error) {
+    // Still bring back the recording and files: they matter most when something went wrong.
+    error.partial = await finish();
+    throw error;
+  }
+  return { leaseId, exitCode, timedOut, timeoutSeconds, dashboardUrl: lease.dashboard_url, ...(await finish()) };
+
+  // 5. Recording and files, before the caller releases the machine. Never throws.
+  async function finish() {
+    let recordingPath = null;
+    if (recording) {
+      try {
+        const stopped = await client.record(leaseId, "stop");
+        if (stopped?.url) {
+          const data = await client.download(stopped.url);
+          const fileName = path.basename(stopped.name || "recording.mp4").replace(/[^A-Za-z0-9._-]/g, "_");
+          recordingPath = path.join(destDir, "recording", fileName);
+          fs.mkdirSync(path.dirname(recordingPath), { recursive: true });
+          fs.writeFileSync(recordingPath, data);
+          log.info(`Saved the screen recording (${Math.round(data.length / 1024)} KB${stopped.seconds ? `, ${Math.round(stopped.seconds)} s` : ""}).`);
+        } else {
+          log.warning("The recording stopped but no download link came back.");
+        }
+      } catch (error) {
+        log.warning(`Could not save the screen recording: ${error.message}`);
+      }
+    }
+
+    let files = [];
+    if (artifacts.length) {
+      try {
+        files = await collectFiles({ client, leaseId, cwd, patterns: artifacts, destDir: path.join(destDir, "files"), log });
+      } catch (error) {
+        log.warning(`Could not bring back files: ${error.message}`);
+      }
+    }
+
+    // The command and its output don't stay on the machine.
+    await sh(`rm -rf ${shq(runDir)}`, { timeoutSeconds: 30 }).catch(() => {});
+    return { recordingPath, files };
+  }
+}
+
+/** Calls `fn`, retrying transient failures a few times with a growing pause. */
+async function withRetries(fn, { tries = POLL_RETRIES, sleep, log, what }) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      if (attempt >= tries) throw error;
+      const waitMs = 2000 * 2 ** (attempt - 1);
+      log.warning(`${what} failed (${error.message}); retrying in ${waitMs / 1000} s.`);
+      await sleep(waitMs);
+    }
+  }
+}
+
+/**
+ * Starts the command in the background and streams its output until it ends or times out.
+ * It runs from a script file, so any quoting in `run` is kept as is, with `bash -eo pipefail`
+ * like a GitHub run step. It gets its own process group (setsid, or job control where setsid is
+ * missing, as on macOS), so a timeout can stop everything it started.
+ */
+async function runCommand({ sh, client, leaseId, runDir, cwd, command, env, timeoutSeconds, log, pollMs, sleep, now }) {
   await client.pushFile(leaseId, `${runDir}/cmd.sh`, command.endsWith("\n") ? command : command + "\n");
+  const hasEnv = Object.keys(env).length > 0;
   const start = await sh(
-    `cd ${shq(cwd)} && setsid nohup bash -c 'bash -e ${runDir}/cmd.sh > ${runDir}/out.log 2>&1; echo $? > ${runDir}/exit' > /dev/null 2>&1 < /dev/null &\necho started`,
-    { timeoutSeconds: 30, ...(Object.keys(env).length ? { sensitive: true, env } : {}) },
+    [
+      `cd ${shq(cwd)} || { echo "working-directory not found on the machine: ${cwd.replace(/["\\$`]/g, "")}" >&2; exit 97; }`,
+      `D=${shq(runDir)}`,
+      // $0 inside the inner script is the run directory, so it needs no quoting of its own.
+      `INNER='echo $$ > "$0/pid"; bash -eo pipefail "$0/cmd.sh" > "$0/out.log" 2>&1; echo $? > "$0/exit"'`,
+      `if command -v setsid > /dev/null 2>&1; then setsid nohup bash -c "$INNER" "$D" > /dev/null 2>&1 < /dev/null &`,
+      `else set -m; nohup bash -c "$INNER" "$D" > /dev/null 2>&1 < /dev/null & fi`,
+      `echo started`,
+    ].join("\n"),
+    { timeoutSeconds: 30, ...(hasEnv ? { sensitive: true, env } : {}) },
   );
   if (start.exit_code !== 0) {
     throw new Error(`starting the command failed: ${(start.stderr || start.stdout || "").trim().slice(-500)}`);
   }
   log.info(`Running in ${cwd}:`);
 
-  // 4. Stream the output until the command ends or the timeout passes.
   const startedAt = now();
   let offset = 0;
-  let exitCode = null;
-  let timedOut = false;
   let pending = ""; // a partial last line, held until it ends
   for (;;) {
-    const res = await sh(
-      [
-        `f=${runDir}/out.log`,
-        `size=$(wc -c < "$f" 2>/dev/null | tr -d ' ' || echo 0); [ -z "$size" ] && size=0`,
-        `echo "@@SIZE $size"`,
-        `[ -f ${runDir}/exit ] && echo "@@EXIT $(cat ${runDir}/exit)"`,
-        `echo "@@LOG"`,
-        `n=$((size - ${offset})); [ $n -gt ${LOG_CHUNK_BYTES} ] && n=${LOG_CHUNK_BYTES}`,
-        `[ $n -gt 0 ] && tail -c +$((${offset} + 1)) "$f" | head -c $n`,
-        `true`,
-      ].join("\n"),
-      { timeoutSeconds: 30 },
+    // The exit file is checked before the log size: once the exit is seen, the size read after
+    // it is final, so no output written just before exiting is lost.
+    const res = await withRetries(
+      () =>
+        sh(
+          [
+            `f=${shq(`${runDir}/out.log`)}`,
+            `[ -f ${shq(`${runDir}/pid`)} ] && echo "@@PID"`,
+            `[ -f ${shq(`${runDir}/exit`)} ] && echo "@@EXIT $(cat ${shq(`${runDir}/exit`)})"`,
+            `size=$(wc -c < "$f" 2>/dev/null | tr -d ' ' || echo 0); [ -z "$size" ] && size=0`,
+            `echo "@@SIZE $size"`,
+            `echo "@@LOG"`,
+            `n=$((size - ${offset})); [ $n -gt ${LOG_CHUNK_BYTES} ] && n=${LOG_CHUNK_BYTES}`,
+            `[ $n -gt 0 ] && tail -c +$((${offset} + 1)) "$f" | head -c $n`,
+            `true`,
+          ].join("\n"),
+          // The output may contain secret values, so it is kept out of Embody's logs too.
+          { timeoutSeconds: 30, sensitive: true },
+        ),
+      { sleep, log, what: "Reading the command's output" },
     );
     const out = res.stdout ?? "";
     const marker = out.indexOf("@@LOG\n");
@@ -215,64 +332,33 @@ export async function runOnEmbody(o) {
     const chunk = marker >= 0 ? out.slice(marker + 6) : "";
     const size = Number(/@@SIZE (\d+)/.exec(head)?.[1] ?? 0);
     const exitMatch = /@@EXIT (-?\d+)/.exec(head);
+    const started = head.includes("@@PID");
 
     if (chunk) {
-      offset = Math.min(size, offset + LOG_CHUNK_BYTES);
+      offset = Math.min(size, offset + LOG_CHUNK_BYTES); // exactly the bytes the machine sent
       const lines = (pending + chunk).split("\n");
       pending = lines.pop();
       for (const line of lines) log.output(line);
     }
     if (exitMatch && offset >= size) {
       if (pending) log.output(pending);
-      exitCode = Number(exitMatch[1]);
-      break;
+      return { exitCode: Number(exitMatch[1]), timedOut: false };
+    }
+    if (!started && !exitMatch && now() - startedAt > START_GRACE_MS) {
+      throw new Error(`the command did not start on the machine within ${START_GRACE_MS / 1000} s`);
     }
     if (now() - startedAt > timeoutSeconds * 1000) {
       if (pending) log.output(pending);
-      timedOut = true;
-      log.warning(`The command ran longer than ${timeoutMinutes} minutes and was stopped.`);
-      await sh(`pkill -f ${shq(`${runDir}/cmd.sh`)} || true`, { timeoutSeconds: 30 }).catch(() => {});
-      break;
+      log.warning(`The command ran longer than ${Math.round(timeoutSeconds / 60)} minutes and was stopped.`);
+      // Stop the whole process group (the command and everything it started: npm, browsers...).
+      const pid = shq(`${runDir}/pid`);
+      await sh(
+        `p=$(cat ${pid} 2>/dev/null); if [ -n "$p" ]; then kill -TERM -- -"$p" 2>/dev/null || kill -TERM "$p"; sleep 3; kill -KILL -- -"$p" 2>/dev/null; fi; true`,
+        { timeoutSeconds: 30 },
+      ).catch(() => {});
+      return { exitCode: null, timedOut: true };
     }
     // Poll again at once while there is more log to read.
     if (!chunk || offset >= size) await sleep(pollMs);
   }
-
-  // 5. Recording and files, before the caller releases the machine.
-  let recordingPath = null;
-  if (recording) {
-    try {
-      const stopped = await client.record(leaseId, "stop");
-      if (stopped?.url) {
-        const data = await client.download(stopped.url);
-        const name = path.basename(stopped.name || "recording.mp4").replace(/[^A-Za-z0-9._-]/g, "_");
-        recordingPath = path.join(destDir, "recording", name);
-        fs.mkdirSync(path.dirname(recordingPath), { recursive: true });
-        fs.writeFileSync(recordingPath, data);
-        log.info(`Saved the screen recording (${Math.round(data.length / 1024)} KB${stopped.seconds ? `, ${Math.round(stopped.seconds)} s` : ""}).`);
-      } else {
-        log.warning("The recording stopped but no download link came back.");
-      }
-    } catch (error) {
-      log.warning(`Could not save the screen recording: ${error.message}`);
-    }
-  }
-
-  let files = [];
-  if (artifacts.length) {
-    try {
-      files = await collectFiles({
-        client,
-        leaseId,
-        cwd,
-        patterns: artifacts,
-        destDir: path.join(destDir, "files"),
-        log,
-      });
-    } catch (error) {
-      log.warning(`Could not bring back files: ${error.message}`);
-    }
-  }
-
-  return { leaseId, exitCode, timedOut, dashboardUrl: lease.dashboard_url, recordingPath, files };
 }

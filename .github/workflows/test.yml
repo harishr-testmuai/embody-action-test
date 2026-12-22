@@ -6,27 +6,94 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write
 
 jobs:
-  # The machine fetches this (private) repository with the job's token.
-  private-checkout:
+  # Unit tests, and a check that dist/ was rebuilt from src/.
+  unit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - name: dist/ is up to date
+        run: git diff --exit-code -- dist
+
+  # The machine fetches this (private) repository with the job's token. Two legs at once: the quick
+  # one finishes while the slow one still runs, so its cleanup must not release the slow one's machine.
+  private-checkout:
+    # Pull requests from forks get no secrets.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        leg: [quick, slow]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
       - uses: ./
         with:
           username: ${{ secrets.LT_USERNAME }}
           access-key: ${{ secrets.LT_ACCESS_KEY }}
-          run: git log -1 --oneline && ls action.yml
+          run: |
+            git log -1 --oneline
+            ls action.yml
+            if [ "$LEG" = slow ]; then sleep 60; fi
+          env: LEG=${{ matrix.leg }}
           record: "false"
           timeout-minutes: "5"
+          artifact-name: embody-checkout-${{ matrix.leg }}
+
+  # Failures must be reported, quickly.
+  failures:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - id: pipe
+        uses: ./
+        continue-on-error: true
+        with:
+          username: ${{ secrets.LT_USERNAME }}
+          access-key: ${{ secrets.LT_ACCESS_KEY }}
+          checkout: "false"
+          run: |
+            false | cat
+            echo "this line must not run"
+          record: "false"
+          summary: "false"
+          timeout-minutes: "2"
+      - id: missing-dir
+        uses: ./
+        continue-on-error: true
+        with:
+          username: ${{ secrets.LT_USERNAME }}
+          access-key: ${{ secrets.LT_ACCESS_KEY }}
+          working-directory: no/such/folder
+          run: echo "this must not run"
+          record: "false"
+          summary: "false"
+          timeout-minutes: "10"
+      - name: Both failed, for the right reasons
+        env:
+          PIPE_PASSED: ${{ steps.pipe.outputs.passed }}
+          PIPE_EXIT: ${{ steps.pipe.outputs.exit-code }}
+          DIR_OUTCOME: ${{ steps.missing-dir.outcome }}
+        run: |
+          echo "pipe: passed=$PIPE_PASSED exit-code=$PIPE_EXIT; missing dir: $DIR_OUTCOME"
+          [ "$PIPE_PASSED" = false ] && [ "$PIPE_EXIT" = 1 ] && [ "$DIR_OUTCOME" = failure ]
 
   # A real test suite: files (one over 256 KB), the recording, the summary and the PR comment.
   playwright-sample:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
       - id: embody
         uses: ./
         with:
@@ -37,7 +104,10 @@ jobs:
             git clone -q --depth 1 https://github.com/LambdaTest/Embody-Playwright-Sample sample
             cd sample
             npm ci --no-audit --no-fund
-            CHROME_PATH=/usr/bin/google-chrome WORKERS=4 ./run.sh --headed
+            ./run.sh --headed
+          env: |
+            CHROME_PATH=/usr/bin/google-chrome
+            WORKERS=4
           artifacts: |
             sample/results/**/summary.md
             sample/results/**/report.json
@@ -46,6 +116,11 @@ jobs:
           pr-comment: "true"
       - name: Show the outputs
         if: always()
+        env:
+          PASSED: ${{ steps.embody.outputs.passed }}
+          EXIT_CODE: ${{ steps.embody.outputs.exit-code }}
+          LEASE: ${{ steps.embody.outputs.lease-id }}
+          RESULTS: ${{ steps.embody.outputs.results-dir }}
         run: |
-          echo "passed=${{ steps.embody.outputs.passed }} exit-code=${{ steps.embody.outputs.exit-code }} lease=${{ steps.embody.outputs.lease-id }}"
-          ls -R "${{ steps.embody.outputs.results-dir }}" || true
+          echo "passed=$PASSED exit-code=$EXIT_CODE lease=$LEASE"
+          ls -R "$RESULTS" || true

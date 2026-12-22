@@ -72,9 +72,10 @@ describe("buildReport", () => {
 });
 
 describe("pullRequestNumber", () => {
-  it("reads pull_request and issue_comment events", () => {
+  it("reads pull_request events only", () => {
     expect(pullRequestNumber({ pull_request: { number: 7 } })).toBe(7);
-    expect(pullRequestNumber({ issue: { number: 8, pull_request: {} } })).toBe(8);
+    // On issue_comment the commit tested is the default branch, so no report goes on the PR.
+    expect(pullRequestNumber({ issue: { number: 8, pull_request: {} } })).toBe(null);
     expect(pullRequestNumber({ issue: { number: 8 } })).toBe(null);
     expect(pullRequestNumber({ ref: "refs/heads/main" })).toBe(null);
     expect(pullRequestNumber(null)).toBe(null);
@@ -107,11 +108,20 @@ describe("upsertComment", () => {
 
   it("updates the comment with the marker, looking past the first page", async () => {
     const full = Array.from({ length: 100 }, (_, i) => ({ id: i + 1, body: "x" }));
-    const gh = fakeGitHub([full, [{ id: 555, body: "<!-- m -->\nold" }]]);
+    const gh = fakeGitHub([full, [{ id: 555, body: "<!-- m -->\nold", user: { type: "Bot" } }]]);
     expect(await upsertComment({ ...args, fetchImpl: gh.fetchImpl })).toBe("updated");
     const patch = gh.calls.at(-1);
     expect(patch.method).toBe("PATCH");
     expect(patch.url).toBe("https://api.github.com/repos/o/r/issues/comments/555");
+  });
+
+  it("ignores a marker someone else wrote", async () => {
+    const gh = fakeGitHub([[{ id: 9, body: "<!-- m --> gotcha", user: { type: "User", login: "mallory" } }]]);
+    expect(await upsertComment({ ...args, fetchImpl: gh.fetchImpl })).toBe("created");
+  });
+
+  it("keeps the marker inside its HTML comment", () => {
+    expect(commentMarker("a --> <b>")).toBe("<!-- run-on-testmu-embody:a_--___b_ -->");
   });
 
   it("explains a 403", async () => {
