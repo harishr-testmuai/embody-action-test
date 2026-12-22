@@ -57,7 +57,7 @@ inputs:
     required: false
     default: "true"
   pr-comment:
-    description: On pull requests, post the same report as a comment, and update it on later runs instead of adding new ones. Needs "permissions: pull-requests: write". Fork pull requests get a warning instead, because their token can't comment.
+    description: "On pull requests, post the same report as a comment, and update it on later runs instead of adding new ones. Needs the workflow permission pull-requests: write. Fork pull requests get a warning instead, because their token can't comment."
     required: false
     default: "false"
 
