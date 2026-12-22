@@ -5,14 +5,21 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 export const DEFAULT_URL = "https://embody-mcp.lambdatest.com/mcp";
+export const VERSION = "0.1.0";
+/** The only host recordings are downloaded from, with the account's credentials. */
+export const DOWNLOAD_HOST = "embody-api.lambdatest.com";
+/** Most tool calls are quick. Calls that wait on the server (lease waits, exec) get their own, longer limit. */
+const DEFAULT_CALL_TIMEOUT_MS = 120_000;
+const DOWNLOAD_TIMEOUT_MS = 5 * 60_000;
 
 export class EmbodyError extends Error {
   constructor(tool, message) {
     super(`Embody ${tool} failed: ${message}`);
     this.name = "EmbodyError";
     this.tool = tool;
-    // Embody puts codes such as INSUFFICIENT_CREDITS in its error text.
-    this.code = /\b([A-Z][A-Z_]{3,})\b/.exec(message)?.[1];
+    // Embody puts codes such as INSUFFICIENT_CREDITS or NOT_AVAILABLE in its error text.
+    // Requiring an underscore keeps plain words such as HTTP out.
+    this.code = /\b([A-Z]+(?:_[A-Z]+)+)\b/.exec(message)?.[1];
   }
 }
 
@@ -21,7 +28,7 @@ export const basicAuth = (username, accessKey) =>
   "Basic " + Buffer.from(`${username}:${accessKey}`).toString("base64");
 
 export class EmbodyClient {
-  constructor({ username, accessKey, url = DEFAULT_URL, version = "0.0.0" }) {
+  constructor({ username, accessKey, url = DEFAULT_URL, version = VERSION }) {
     this.url = url;
     this.authorization = basicAuth(username, accessKey);
     this.version = version;
@@ -36,10 +43,13 @@ export class EmbodyClient {
     await this.client.connect(transport);
   }
 
-  /** Calls a tool and returns its structured result. Throws EmbodyError when the tool reports an error. */
-  async call(name, args = {}) {
+  /**
+   * Calls a tool and returns its structured result. Throws EmbodyError when the tool reports an error.
+   * `timeoutMs` replaces the MCP SDK's 60-second default, which would otherwise cut long calls short.
+   */
+  async call(name, args = {}, { timeoutMs = DEFAULT_CALL_TIMEOUT_MS } = {}) {
     if (!this.client) await this.connect();
-    const result = await this.client.callTool({ name, arguments: args });
+    const result = await this.client.callTool({ name, arguments: args }, undefined, { timeout: timeoutMs });
     const text = (result.content ?? [])
       .filter((c) => c.type === "text")
       .map((c) => c.text)
@@ -61,13 +71,17 @@ export class EmbodyClient {
   }
 
   exec(leaseId, command, { timeoutSeconds = 60, sensitive = false, env } = {}) {
-    return this.call("exec", {
-      lease_id: leaseId,
-      command,
-      timeout_seconds: timeoutSeconds,
-      ...(sensitive ? { sensitive: true } : {}),
-      ...(env && Object.keys(env).length ? { env } : {}),
-    });
+    return this.call(
+      "exec",
+      {
+        lease_id: leaseId,
+        command,
+        timeout_seconds: timeoutSeconds,
+        ...(sensitive ? { sensitive: true } : {}),
+        ...(env && Object.keys(env).length ? { env } : {}),
+      },
+      { timeoutMs: (timeoutSeconds + 30) * 1000 },
+    );
   }
 
   pushFile(leaseId, remotePath, content) {
@@ -93,13 +107,18 @@ export class EmbodyClient {
   }
 
   /** Downloads a recording. Its URL needs the same credentials (it answers 401 without them). */
-  async download(url) {
-    // The credentials go only to Embody's own HTTPS hosts, whatever URL comes back.
+  async download(url, fetchImpl = fetch) {
+    // The credentials go only to Embody's recording host over HTTPS, whatever URL comes back,
+    // and redirects are refused so they can't be sent anywhere else.
     const { protocol, hostname } = new URL(url);
-    if (protocol !== "https:" || !(hostname === "lambdatest.com" || hostname.endsWith(".lambdatest.com"))) {
+    if (protocol !== "https:" || hostname !== DOWNLOAD_HOST) {
       throw new Error(`refusing to send credentials to ${hostname}`);
     }
-    const res = await fetch(url, { headers: { Authorization: this.authorization } });
+    const res = await fetchImpl(url, {
+      headers: { Authorization: this.authorization },
+      redirect: "error",
+      signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+    });
     if (!res.ok) throw new Error(`download failed: HTTP ${res.status}`);
     return Buffer.from(await res.arrayBuffer());
   }

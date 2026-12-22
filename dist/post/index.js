@@ -11,6 +11,7 @@ import { EventEmitter as __WEBPACK_EXTERNAL_MODULE_events_EventEmitter__ } from 
 import { spawn as __WEBPACK_EXTERNAL_MODULE_child_process_spawn__ } from "child_process";
 import "assert";
 import { setTimeout as __WEBPACK_EXTERNAL_MODULE_timers_setTimeout__ } from "timers";
+import "node:crypto";
 /******/ var __webpack_modules__ = ({
 
 /***/ 779
@@ -57718,14 +57719,21 @@ class StreamableHTTPClientTransport {
 
 
 const DEFAULT_URL = "https://embody-mcp.lambdatest.com/mcp";
+const VERSION = "0.1.0";
+/** The only host recordings are downloaded from, with the account's credentials. */
+const DOWNLOAD_HOST = "embody-api.lambdatest.com";
+/** Most tool calls are quick. Calls that wait on the server (lease waits, exec) get their own, longer limit. */
+const DEFAULT_CALL_TIMEOUT_MS = 120_000;
+const DOWNLOAD_TIMEOUT_MS = 5 * 60_000;
 
 class EmbodyError extends Error {
   constructor(tool, message) {
     super(`Embody ${tool} failed: ${message}`);
     this.name = "EmbodyError";
     this.tool = tool;
-    // Embody puts codes such as INSUFFICIENT_CREDITS in its error text.
-    this.code = /\b([A-Z][A-Z_]{3,})\b/.exec(message)?.[1];
+    // Embody puts codes such as INSUFFICIENT_CREDITS or NOT_AVAILABLE in its error text.
+    // Requiring an underscore keeps plain words such as HTTP out.
+    this.code = /\b([A-Z]+(?:_[A-Z]+)+)\b/.exec(message)?.[1];
   }
 }
 
@@ -57734,7 +57742,7 @@ const basicAuth = (username, accessKey) =>
   "Basic " + Buffer.from(`${username}:${accessKey}`).toString("base64");
 
 class EmbodyClient {
-  constructor({ username, accessKey, url = DEFAULT_URL, version = "0.0.0" }) {
+  constructor({ username, accessKey, url = DEFAULT_URL, version = VERSION }) {
     this.url = url;
     this.authorization = basicAuth(username, accessKey);
     this.version = version;
@@ -57749,10 +57757,13 @@ class EmbodyClient {
     await this.client.connect(transport);
   }
 
-  /** Calls a tool and returns its structured result. Throws EmbodyError when the tool reports an error. */
-  async call(name, args = {}) {
+  /**
+   * Calls a tool and returns its structured result. Throws EmbodyError when the tool reports an error.
+   * `timeoutMs` replaces the MCP SDK's 60-second default, which would otherwise cut long calls short.
+   */
+  async call(name, args = {}, { timeoutMs = DEFAULT_CALL_TIMEOUT_MS } = {}) {
     if (!this.client) await this.connect();
-    const result = await this.client.callTool({ name, arguments: args });
+    const result = await this.client.callTool({ name, arguments: args }, undefined, { timeout: timeoutMs });
     const text = (result.content ?? [])
       .filter((c) => c.type === "text")
       .map((c) => c.text)
@@ -57774,13 +57785,17 @@ class EmbodyClient {
   }
 
   exec(leaseId, command, { timeoutSeconds = 60, sensitive = false, env } = {}) {
-    return this.call("exec", {
-      lease_id: leaseId,
-      command,
-      timeout_seconds: timeoutSeconds,
-      ...(sensitive ? { sensitive: true } : {}),
-      ...(env && Object.keys(env).length ? { env } : {}),
-    });
+    return this.call(
+      "exec",
+      {
+        lease_id: leaseId,
+        command,
+        timeout_seconds: timeoutSeconds,
+        ...(sensitive ? { sensitive: true } : {}),
+        ...(env && Object.keys(env).length ? { env } : {}),
+      },
+      { timeoutMs: (timeoutSeconds + 30) * 1000 },
+    );
   }
 
   pushFile(leaseId, remotePath, content) {
@@ -57806,13 +57821,18 @@ class EmbodyClient {
   }
 
   /** Downloads a recording. Its URL needs the same credentials (it answers 401 without them). */
-  async download(url) {
-    // The credentials go only to Embody's own HTTPS hosts, whatever URL comes back.
+  async download(url, fetchImpl = fetch) {
+    // The credentials go only to Embody's recording host over HTTPS, whatever URL comes back,
+    // and redirects are refused so they can't be sent anywhere else.
     const { protocol, hostname } = new URL(url);
-    if (protocol !== "https:" || !(hostname === "lambdatest.com" || hostname.endsWith(".lambdatest.com"))) {
+    if (protocol !== "https:" || hostname !== DOWNLOAD_HOST) {
       throw new Error(`refusing to send credentials to ${hostname}`);
     }
-    const res = await fetch(url, { headers: { Authorization: this.authorization } });
+    const res = await fetchImpl(url, {
+      headers: { Authorization: this.authorization },
+      redirect: "error",
+      signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+    });
     if (!res.ok) throw new Error(`download failed: HTTP ${res.status}`);
     return Buffer.from(await res.arrayBuffer());
   }
@@ -57823,16 +57843,23 @@ class EmbodyClient {
   }
 }
 
+;// external "node:crypto"
+
 ;// ./src/labels.js
-// Labels put on every lease this job creates, so the post step (and a later run)
-// can find leases a crashed or cancelled job left behind.
-function runLabels(environment = process.env) {
+/* unused harmony import specifier */ var randomUUID;
+// Labels put on every lease this step creates, so the post step can find a lease a crashed or
+// cancelled step left behind. `embody_step` is unique to each use of the action: matrix legs share
+// the repository, run and job id, so without it one leg's cleanup would release another leg's machine.
+
+
+function runLabels(environment = process.env, stepId = randomUUID()) {
   return {
     source: "github-action",
     github_repository: environment.GITHUB_REPOSITORY ?? "",
     github_run_id: environment.GITHUB_RUN_ID ?? "",
     github_run_attempt: environment.GITHUB_RUN_ATTEMPT ?? "",
     github_job: environment.GITHUB_JOB ?? "",
+    embody_step: stepId,
   };
 }
 
@@ -57842,7 +57869,7 @@ const hasLabels = (lease, labels) =>
 
 ;// ./src/post.js
 // Post step: runs after the job's steps, including when the run step failed or the job
-// was cancelled. Releases any lease of this job that is still active. Never fails the job.
+// was cancelled. Releases any lease this step created that is still active. Never fails the job.
 
 
 
@@ -57862,8 +57889,9 @@ async function post() {
   try {
     const toRelease = new Set();
     if (leaseId && !released) toRelease.add(leaseId);
-    if (labels.github_run_id) {
-      // Also any other active lease of this job, for example one created before a crash.
+    if (labels.embody_step) {
+      // Also a lease this step created but never recorded, for example if it crashed right after
+      // lease_create. Matching on embody_step keeps other steps' and matrix legs' leases safe.
       const { leases = [] } = await client.leaseGet({});
       for (const lease of leases) {
         if (lease.state !== "ended" && hasLabels(lease, labels)) toRelease.add(lease.lease_id);

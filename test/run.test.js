@@ -2,10 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { globBase, matchFiles, parsePatterns } from "../src/collect.js";
-import { joinWorkingDirectory, parseEnv, runOnEmbody, shq } from "../src/run.js";
+import { collectFiles, globBase, matchFiles, parsePatterns, searchPlan } from "../src/collect.js";
+import { joinWorkingDirectory, parseEnv, runOnEmbody } from "../src/run.js";
 import { EmbodyError } from "../src/embody.js";
 import { hasLabels, runLabels } from "../src/labels.js";
+import { maskSecrets, shq } from "../src/util.js";
 
 /**
  * A fake Embody. The command's output arrives in `chunks`, one per poll; the command
@@ -18,6 +19,9 @@ function fakeClient({
   checkoutExit = 0,
   files = {},
   recordFails = false,
+  startExit = 0,
+  starts = true, // the background command writes its pid
+  pollFailures = 0, // polls that throw before one succeeds
 } = {}) {
   const calls = [];
   let log = "";
@@ -61,16 +65,25 @@ function fakeClient({
     },
     async exec(leaseId, command, opts = {}) {
       calls.push(["exec", command, opts]);
-      if (command.includes("for b in")) return { exit_code: 0, stdout: Object.keys(files).concat("results/big.bin").join("\n") + "\n" };
+      if (command.includes("-prune")) return { exit_code: 0, stdout: Object.keys(files).concat("results/big.bin").join("\n") + "\n" };
       if (command.includes('echo "$HOME"')) return { exit_code: 0, stdout: "/home/agent\n" };
       if (command.includes("git init")) {
         return checkoutExit === 0
           ? { exit_code: 0, stdout: "abc1234 Fix the thing\n" }
           : { exit_code: checkoutExit, stdout: "", stderr: "fatal: couldn't find remote ref\n" };
       }
-      if (command.includes("setsid nohup")) return { exit_code: 0, stdout: "started\n" };
-      if (command.includes("pkill")) return { exit_code: 0, stdout: "" };
+      if (command.includes("setsid nohup")) {
+        return startExit === 0
+          ? { exit_code: 0, stdout: "started\n" }
+          : { exit_code: startExit, stdout: "", stderr: "working-directory not found on the machine: /x\n" };
+      }
+      if (command.includes("kill -TERM")) return { exit_code: 0, stdout: "" };
+      if (command.startsWith("rm -rf '")) return { exit_code: 0, stdout: "" };
       if (command.includes("@@SIZE")) {
+        if (pollFailures > 0) {
+          pollFailures--;
+          throw new Error("network blip");
+        }
         const offset = Number(/tail -c \+\$\(\((\d+) \+ 1\)\)/.exec(command)[1]);
         if (polls < chunks.length) log += chunks[polls];
         polls++;
@@ -78,7 +91,7 @@ function fakeClient({
         const rest = log.slice(offset, offset + 15000);
         return {
           exit_code: 0,
-          stdout: `@@SIZE ${log.length}\n${done ? `@@EXIT ${exitCode}\n` : ""}@@LOG\n${rest}`,
+          stdout: `${starts ? "@@PID\n" : ""}${done ? `@@EXIT ${exitCode}\n` : ""}@@SIZE ${log.length}\n@@LOG\n${rest}`,
         };
       }
       throw new Error(`unexpected command: ${command}`);
@@ -164,7 +177,7 @@ describe("runOnEmbody", () => {
     await runOnEmbody(base(client, log, { checkout: false, repo: undefined }));
     expect(client.calls.some((c) => c[0] === "exec" && c[1].includes("git init"))).toBe(false);
     const start = client.calls.find((c) => c[0] === "exec" && c[1].includes("setsid"));
-    expect(start[1]).toContain("cd '/home/agent' &&");
+    expect(start[1]).toContain("cd '/home/agent' ||");
   });
 
   it("fails clearly when the checkout fails", async () => {
@@ -186,7 +199,7 @@ describe("runOnEmbody", () => {
     const { log } = capture();
     await runOnEmbody(base(client, log, { workingDirectory: "packages/web" }));
     const start = client.calls.find((c) => c[0] === "exec" && c[1].includes("setsid"));
-    expect(start[1]).toContain("cd '/home/agent/embody-work/packages/web' &&");
+    expect(start[1]).toContain("cd '/home/agent/embody-work/packages/web' ||");
   });
 
   it("waits for a queued lease", async () => {
@@ -209,7 +222,8 @@ describe("runOnEmbody", () => {
     let t = 0;
     const result = await runOnEmbody(base(client, log, { timeoutMinutes: 1, now: () => (t += 20000) }));
     expect(result).toMatchObject({ timedOut: true, exitCode: null });
-    expect(client.calls.some((c) => c[0] === "exec" && c[1].includes("pkill"))).toBe(true);
+    // The whole process group is stopped, not just the wrapper script.
+    expect(client.calls.some((c) => c[0] === "exec" && c[1].includes('kill -TERM -- -"$p"'))).toBe(true);
     expect(out.warning[0]).toMatch(/longer than 1 minutes/);
   });
 
@@ -226,11 +240,138 @@ describe("runOnEmbody", () => {
     await runOnEmbody(base(client, log, { onLease: (l) => (seen = l.lease_id) })).catch(() => {});
     expect(seen).toBe("lse-test-1");
   });
+
+  it("runs the command with bash -eo pipefail in its own process group", async () => {
+    const client = fakeClient();
+    const { log } = capture();
+    await runOnEmbody(base(client, log));
+    const start = client.calls.find((c) => c[0] === "exec" && c[1].includes("nohup"));
+    expect(start[1]).toContain('bash -eo pipefail "$0/cmd.sh"');
+    expect(start[1]).toContain("setsid nohup");
+    expect(start[1]).toContain("set -m; nohup"); // where setsid is missing (macOS)
+  });
+
+  it("fails at once when the working directory is missing", async () => {
+    const client = fakeClient({ startExit: 97 });
+    const { log } = capture();
+    await expect(runOnEmbody(base(client, log))).rejects.toThrow(/working-directory not found/);
+  });
+
+  it("fails when the command never starts, instead of waiting for the timeout", async () => {
+    const client = fakeClient({ starts: false, exitCode: null });
+    const { log } = capture();
+    let t = 0;
+    await expect(runOnEmbody(base(client, log, { timeoutMinutes: 30, now: () => (t += 20000) }))).rejects.toThrow(/did not start/);
+  });
+
+  it("checks for the exit file before reading the log size, so no last lines are lost", async () => {
+    const client = fakeClient();
+    const { log } = capture();
+    await runOnEmbody(base(client, log));
+    const poll = client.calls.find((c) => c[0] === "exec" && c[1].includes("@@SIZE"));
+    expect(poll[1].indexOf("@@EXIT")).toBeLessThan(poll[1].indexOf("@@SIZE"));
+    expect(poll[2].sensitive).toBe(true); // output may hold secrets
+  });
+
+  it("retries a poll that fails, and gives up after five tries", async () => {
+    const { out, log } = capture();
+    const ok = await runOnEmbody(base(fakeClient({ pollFailures: 2 }), log));
+    expect(ok.exitCode).toBe(0);
+    expect(out.warning.filter((w) => /retrying/.test(w))).toHaveLength(2);
+    await expect(runOnEmbody(base(fakeClient({ pollFailures: 5 }), capture().log))).rejects.toThrow(/network blip/);
+  });
+
+  it("still brings back files and the recording when the run fails", async () => {
+    const client = fakeClient({ pollFailures: 5, files: { "out/a.txt": "a" } });
+    const { log } = capture();
+    const destDir = fs.mkdtempSync(path.join(os.tmpdir(), "embody-test-"));
+    const error = await runOnEmbody(base(client, log, { record: true, artifacts: ["out/*.txt"], destDir })).catch((e) => e);
+    expect(error.message).toMatch(/network blip/);
+    expect(error.partial.files).toEqual(["out/a.txt"]);
+    expect(error.partial.recordingPath).toMatch(/recording-1\.mp4$/);
+  });
+
+  it("removes the command and its output from the machine afterwards", async () => {
+    const client = fakeClient();
+    const { log } = capture();
+    await runOnEmbody(base(client, log));
+    expect(client.calls.at(-1)[1]).toBe("rm -rf '/home/agent/embody-run'");
+  });
+
+  it("sends the token through GIT_CONFIG variables, never on a command line", async () => {
+    const client = fakeClient();
+    const { log } = capture();
+    await runOnEmbody(base(client, log, { repo: { url: "https://github.com/acme/app.git", sha: "0123456789abcdef", token: "ghs_secret", isPrivate: true } }));
+    const checkout = client.calls.find((c) => c[0] === "exec" && c[1].includes("git init"));
+    expect(checkout[1]).toContain("GIT_CONFIG_KEY_0=http.extraheader");
+    expect(checkout[1]).not.toContain("git -c");
+    expect(checkout[1]).toContain("GIT_TERMINAL_PROMPT=0");
+    expect(checkout[1]).not.toContain("ghs_secret");
+  });
+
+  it("fits the command into a shorter lease when the plan allows no more", async () => {
+    const client = fakeClient();
+    const create = client.leaseCreate;
+    const ttls = [];
+    client.leaseCreate = async (args) => {
+      ttls.push(args.ttl_seconds);
+      if (args.ttl_seconds > 1800) throw new Error("Embody lease_create failed: INVALID_ARGUMENT: ttl_seconds must be between 60 and 1800");
+      return create(args);
+    };
+    const { out, log } = capture();
+    const result = await runOnEmbody(base(client, log, { timeoutMinutes: 30 }));
+    expect(ttls).toEqual([2400, 1800]);
+    expect(result.timeoutSeconds).toBe(1200); // 30 min lease minus 10 for setup
+    expect(out.warning.join()).toMatch(/at most 30 minutes, so the command gets 20 minutes instead of 30/);
+  });
+
+  it("waits for a parallel session to come free", async () => {
+    const client = fakeClient();
+    const create = client.leaseCreate;
+    let busy = 3;
+    client.leaseCreate = async (args) => {
+      if (busy-- > 0) throw new Error("Embody lease_create failed: CONCURRENCY_LIMIT_REACHED: concurrent lease limit reached");
+      return create(args);
+    };
+    const { out, log } = capture();
+    const result = await runOnEmbody(base(client, log));
+    expect(result.exitCode).toBe(0);
+    expect(out.info.filter((m) => /parallel Embody sessions are in use/.test(m))).toHaveLength(1);
+  });
+
+  it("gives up waiting for a parallel session after 15 minutes", async () => {
+    const client = fakeClient();
+    client.leaseCreate = async () => {
+      throw new Error("Embody lease_create failed: CONCURRENCY_LIMIT_REACHED");
+    };
+    let t = 0;
+    await expect(runOnEmbody(base(client, capture().log, { now: () => (t += 60_000) }))).rejects.toThrow(/within 15 minutes/);
+  });
+
+  it("passes other lease errors through", async () => {
+    const client = fakeClient();
+    client.leaseCreate = async () => {
+      throw new Error("Embody lease_create failed: INSUFFICIENT_CREDITS");
+    };
+    await expect(runOnEmbody(base(client, capture().log))).rejects.toThrow(/INSUFFICIENT_CREDITS/);
+  });
+
+  it("refuses a timeout longer than the lease can last", async () => {
+    const { log } = capture();
+    await expect(runOnEmbody(base(fakeClient(), log, { timeoutMinutes: 351 }))).rejects.toThrow(/between 1 and 350/);
+  });
+
+  it("refuses an odd home directory", async () => {
+    const client = fakeClient();
+    const exec = client.exec;
+    client.exec = async (l, cmd, o) => (cmd.includes('echo "$HOME"') ? { stdout: "\n" } : exec(l, cmd, o));
+    await expect(runOnEmbody(base(client, capture().log))).rejects.toThrow(/home directory/);
+  });
 });
 
 describe("helpers", () => {
   it("parses env lines", () => {
-    expect(parseEnv("A=1\n\n# note\nB = two=2\n")).toEqual({ A: "1", B: " two=2" });
+    expect(parseEnv("A=1\n\n# note\nB = two=2\n")).toEqual({ A: "1", B: "two=2" });
     expect(() => parseEnv("NOVALUE")).toThrow(/KEY=VALUE/);
     expect(() => parseEnv("1BAD=x")).toThrow(/invalid name/);
   });
@@ -251,8 +392,21 @@ describe("helpers", () => {
     expect(hasLabels({ labels: { ...labels, github_run_id: "43" } }, labels)).toBe(false);
   });
 
+  it("gives every step its own label, so matrix legs never release each other's machines", () => {
+    const env = { GITHUB_REPOSITORY: "acme/app", GITHUB_RUN_ID: "42", GITHUB_RUN_ATTEMPT: "1", GITHUB_JOB: "test" };
+    const legA = runLabels(env);
+    const legB = runLabels(env);
+    expect(legA.embody_step).not.toBe(legB.embody_step);
+    expect(hasLabels({ labels: legB }, legA)).toBe(false);
+  });
+
   it("reads error codes from Embody errors", () => {
     expect(new EmbodyError("lease_create", "INSUFFICIENT_CREDITS: add credits").code).toBe("INSUFFICIENT_CREDITS");
+    expect(new EmbodyError("exec", "HTTP 500 from server").code).toBeUndefined();
+  });
+
+  it("masks secrets in text GitHub doesn't mask", () => {
+    expect(maskSecrets("git said ghs_x and k3y", ["ghs_x", "k3y", ""])).toBe("git said *** and ***");
   });
 });
 
@@ -270,6 +424,18 @@ describe("recording and files", () => {
     expect(path.basename(result.recordingPath)).toBe("recording-1.mp4");
   });
 
+  it("retries a recording that can't start yet", async () => {
+    const client = fakeClient();
+    const record = client.record;
+    let failures = 2;
+    client.record = async (l, action) => {
+      if (action === "start" && failures-- > 0) throw new Error("MACHINE_UNREACHABLE: retry in a few seconds");
+      return record(l, action);
+    };
+    const result = await runOnEmbody(base(client, capture().log, { record: true, destDir: fs.mkdtempSync(path.join(os.tmpdir(), "embody-test-")) }));
+    expect(result.recordingPath).toMatch(/recording-1\.mp4$/);
+  });
+
   it("keeps going when recording fails", async () => {
     const client = fakeClient({ recordFails: true });
     const { out, log } = capture();
@@ -277,6 +443,7 @@ describe("recording and files", () => {
     expect(result.exitCode).toBe(0);
     expect(result.recordingPath).toBeNull();
     expect(out.warning.join()).toMatch(/could not start/);
+    expect(client.calls.filter((c) => c[0] === "record")).toHaveLength(4); // retried before giving up
   });
 
   it("brings back matching files, keeps their paths, and skips unreadable ones", async () => {
@@ -305,6 +472,36 @@ describe("glob helpers", () => {
     expect(globBase("results/**/summary.md")).toBe("results");
     expect(globBase("*.xml")).toBe(".");
     expect(globBase("a/b/c.txt")).toBe("a/b/c.txt");
+    expect(globBase("a/[x].txt")).toBe("a/[x].txt"); // [ is literal, as in the matcher
+  });
+
+  it("searches only as deep as each pattern needs", () => {
+    expect([...searchPlan(["*.xml", "results/**/*.json", "a/b/*.md", "a/b/*/*.md", "logs/**"])]).toEqual([
+      [".", 1],
+      ["results", null],
+      ["a/b", 2],
+      ["logs", null],
+    ]);
+  });
+
+  it("warns when the listing is cut off", async () => {
+    const { out, log } = capture();
+    const client = {
+      exec: async () => ({ stdout: Array.from({ length: 5001 }, (_, i) => `f${i}.xml`).join("\n") }),
+      pullFile: async () => Buffer.from("x"),
+    };
+    const destDir = fs.mkdtempSync(path.join(os.tmpdir(), "embody-test-"));
+    await collectFiles({ client, leaseId: "l", cwd: "/w", patterns: ["*.xml"], destDir, log });
+    expect(out.warning.join()).toMatch(/More than 5000 files/);
+  });
+
+  it("never writes outside the destination folder", async () => {
+    const { log } = capture();
+    const client = { exec: async () => ({ stdout: "a/../../evil.txt\n" }), pullFile: async () => Buffer.from("x") };
+    const destDir = fs.mkdtempSync(path.join(os.tmpdir(), "embody-test-"));
+    const saved = await collectFiles({ client, leaseId: "l", cwd: "/w", patterns: ["**"], destDir, log });
+    expect(saved).toEqual([]);
+    expect(fs.existsSync(path.join(destDir, "..", "evil.txt"))).toBe(false);
   });
 
   it("matches globs like a shell with globstar", () => {
@@ -320,6 +517,14 @@ describe("glob helpers", () => {
     const c = new EmbodyClient({ username: "u", accessKey: "k" });
     await expect(c.download("https://evil.example.com/x.mp4")).rejects.toThrow(/refusing/);
     await expect(c.download("http://embody-api.lambdatest.com/x.mp4")).rejects.toThrow(/refusing/);
+    await expect(c.download("https://other.lambdatest.com/x.mp4")).rejects.toThrow(/refusing/);
+    let init = null;
+    await c.download("https://embody-api.lambdatest.com/v1/r/x.mp4", async (url, i) => {
+      init = i;
+      return { ok: true, arrayBuffer: async () => new ArrayBuffer(3) };
+    });
+    expect(init.redirect).toBe("error"); // a redirect can't carry the credentials elsewhere
+    expect(init.signal).toBeInstanceOf(AbortSignal);
   });
 });
 

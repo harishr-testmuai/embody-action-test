@@ -2,9 +2,8 @@
   "name": "embody-action",
   "version": "0.1.0",
   "private": true,
-  "description": "GitHub Action: run a command on a TestMu Embody machine (Ubuntu, macOS or Android emulator) and get the result back in your workflow.",
+  "description": "GitHub Action: run a command on a TestMu Embody machine (Ubuntu, macOS, iOS Simulator or Android emulator) and get the result back in your workflow.",
   "type": "module",
-  "main": "dist/main/index.js",
   "scripts": {
     "build": "ncc build src/main.js -o dist/main --license licenses.txt && ncc build src/post.js -o dist/post",
     "test": "vitest run",
@@ -22,5 +21,9 @@
     "@vercel/ncc": "^0.45.1",
     "vitest": "^5.1.2"
   },
-  "license": "MIT"
+  "license": "UNLICENSED",
+  "overrides": {
+    "glob": "^15.0.9",
+    "minimatch": "^11.0.21"
+  }
 }
